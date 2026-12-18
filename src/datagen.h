@@ -102,6 +102,10 @@ struct DataRecord {
     std::uint8_t back_depth = 0;
     std::uint32_t back_nodes = 0;
 };
+// A record a kept-only rescore left unsearched (RescoreOptions::kept_only): the move played and the position's
+// facts only, with depth 0, no nodes and this score, which no search writes (scores are clamped to +-32767).
+inline constexpr std::int16_t UNSEARCHED_SCORE = -32768;
+inline bool unsearched(const DataRecord& r) { return r.score == UNSEARCHED_SCORE && r.depth == 0 && r.nodes == 0; }
 // Bytes a record takes: version 1 26, version 2 28 (best), version 3 31
 // (best, prev_score, stable), version 4 40 (and the backward four).
 inline constexpr std::size_t DATA_RECORD_BYTES = 26;
@@ -114,7 +118,7 @@ struct DataGame {
     std::uint16_t worker = 0;
     std::uint32_t index = 0;
     std::uint64_t seed = 0;
-    std::uint8_t opening = 0;  // 0 standard, 1 Chess324, 2 reservoir (start_index: the pool)
+    std::uint8_t opening = 0;  // 0 standard, 1 Chess324, 2 reservoir (start_index: the pool), 3 a tree position (treegames)
     std::uint16_t start_index = 0;
     std::string fen;
     std::vector<Move> random_moves;
@@ -224,6 +228,13 @@ struct DataOptions {
     // (elsewhere than Windows, which refuses): make it read-only.
     bool share_net = false;
     std::string syzygy;               // for the .params record
+    // The search probes positions of at most this many pieces below a root
+    // the tables don't hold (Searcher::limit_tb_search; the author,
+    // 2026-10-29: round 6's searches read the 68 GB of 6-piece WDL tables
+    // at random, 97% of their hits below such roots, and on Windows the
+    // pages fill all of memory). A tablebase root, for adjudication and the
+    // played-out endings, probes all the tables hold. 0: all, everywhere.
+    int tb_search = 0;
 };
 
 // Adjudication's running state for one game (DataOptions::adj_*). After
@@ -261,43 +272,6 @@ struct LabelPgnOptions {
 };
 std::uint64_t label_pgn(const LabelPgnOptions& opt, std::ostream& log);
 
-// "rescore": new labels for stored positions (the author's practice,
-// 2026-10-03; built 2026-10-07 to test round 1's hand-eval labels, run when
-// CPU time allows). Each game of the data file is replayed as gendata
-// played it (a new game for the search, the random plies unsearched) and
-// every record searched again in move order, the table kept within the
-// game; the record takes the new search's fields and best move (`best`,
-// version 3, with the stability fields) and keeps the move played, so the
-// game replays. Results, endings and filtered stubs stay as they were.
-// Never overwrites: the output must not exist; `<out>.params` records the
-// source, the engine, the network and the budget. Returns the games written.
-//
-// Rolled labels (the author, 2026-10-21: "roll backwards down the tree to pull
-// the additional findings down"): with `roll` (soft nodes per step, e.g.
-// 1000,1000,1000), each position's search (the tip) is followed by searches
-// of the positions before it, one ply at a time (the last but one with the
-// first budget, ...), the table as the tip left it: each finds its successor
-// fresh in the table, so what the tip found travels down the played line, and
-// a position's label is its last such search's. With `back_pass`, after the
-// game a backward pass as gendata's (last position first, the table as the
-// game left it) overwrites the labels (today's design, for comparison). With
-// either, records are written as version 4: the main fields (score, best,
-// depth) are the final label, `nodes` everything spent on the position, and
-// the backward fields hold the tip's own search (score, best move, depth,
-// nodes): one file carries both labels (`datatext label=back` exports the
-// tip's). In check, tablebase wins and losses keep the tip's label.
-struct RescoreOptions {
-    std::string in, out;
-    std::uint64_t soft_nodes = 6000;  // round 3's budget
-    std::uint64_t hard_nodes = 48000;
-    bool soft_scale = true;
-    int hash_mb = 4;
-    std::uint64_t games = 0;  // 0 = all
-    std::vector<std::uint64_t> roll;  // the roll's soft nodes, nearest position first (hard: 8 times)
-    std::uint64_t back_pass = 0;      // an after-game backward pass's soft nodes (hard: 8 times); 0 none
-};
-std::uint64_t rescore_data(const RescoreOptions& opt, std::ostream& log);
-
 // "nnueeval": for held-out data, one line per searched position (not in
 // check, no mate or tablebase score): the loaded network's evaluation, the
 // search score and the game's result, all from the side to move
@@ -307,6 +281,16 @@ std::uint64_t rescore_data(const RescoreOptions& opt, std::ostream& log);
 // number in the file, the ply from its start; tools/research/kingstate_study.py).
 std::uint64_t nnue_eval_data(const std::string& in, std::uint64_t max_positions, std::ostream& out,
                              bool fen = false);
+
+// "emptystudy" (test 198): for nnueeval's positions, a line each: the loaded network's evaluation, the search score,
+// the result (all from the side to move), the game's number and the kings' squares (its own, then the other; from
+// its side, not mirrored) and the number of pieces on the board, then " |" and family E's active inputs from the side
+// to move (state x 64 + square: 0 its side only, 1 the other only, 2 contested; squares from its side, not
+// mirrored). With a network that has family E's slice, each input is followed by ":" and the evaluation's change with
+// it switched off (tools/research/empty_study.py).
+// With `fens`, `in` is a text file of FENs instead (a check: score 0, result 0.5, game 0, and after " #" the changes
+// with none and with all of its family E inputs switched off).
+std::uint64_t nnue_empty_study(const std::string& in, std::uint64_t max_positions, std::ostream& out, bool fens = false);
 
 // "datadump": one line per searched position (FEN and every column).
 void dump_data(const std::string& path, std::uint64_t max_games, std::ostream& out, bool back = false);  // back: the backward pass's score, depth and nodes appended, then both searches' best moves
@@ -373,9 +357,15 @@ std::uint64_t shuffle_data(const ShuffleOptions& opt, std::ostream& log);
 // each side's own view. Written as <out>.part and renamed when complete;
 // an existing output is never overwritten. Returns the records written (0
 // on any failure, said in the log).
+// diff (test 195, a correction net's target): the new score is the network's
+// evaluation less the record's old score (another network's, written by a
+// first relabel), and a record whose evaluation or old score is past `limit`
+// (0: none) is dropped, as is one that isn't a position.
 struct RelabelOptions {
     std::string in, out;
     int scale = 180;
+    bool diff = false;
+    int limit = 0;
 };
 std::uint64_t relabel_data(const RelabelOptions& opt, std::ostream& log);
 
@@ -445,6 +435,15 @@ struct TextOptions {
     // by source (outside games at 0). Below 0: off, scores as searched.
     double blend = -1;
     double blend_scale = 120;
+    // The result's weight by position (the author, 2026-10-27): with
+    // blend_half > 0, blend becomes blend_end / (1 + left / blend_half),
+    // left the plies from this position to the game's last searched one.
+    // The inverse-variance weight if the result drifts from a position's
+    // value as a random walk (its variance growing with each ply left) and
+    // the search score's error is the same everywhere: half at blend_half
+    // plies from the end.
+    double blend_end = 1;
+    double blend_half = 0;
     // Scores multiplied by this first (before thinning and blending), to
     // bring a round onto another round's eval scale: round 1 (NnueScale
     // 120) beside round 2 (180) takes 1.5.
@@ -475,6 +474,72 @@ class Searcher;
 // `searcher` (with its network loaded) only for qs_quiet.
 std::uint64_t data_text(const std::string& in, std::ostream& out, const TextOptions& opt,
                         std::ostream& log, Searcher* searcher = nullptr);
+
+// "rescore": new labels for stored positions (the author's practice,
+// 2026-10-03; built 2026-10-07 to test round 1's hand-eval labels, run when
+// CPU time allows). Each game of the data file is replayed as gendata
+// played it (a new game for the search, the random plies unsearched) and
+// every record searched again in move order, the table kept within the
+// game; the record takes the new search's fields and best move (`best`,
+// version 3, with the stability fields) and keeps the move played, so the
+// game replays. Results, endings and filtered stubs stay as they were, and
+// so do unsearched records (kept_only below).
+// Never overwrites (but resume, below): the output must not exist; `<out>.params` records the
+// source, the engine, the network and the budget. Returns the games written.
+//
+// Rolled labels (the author, 2026-10-21: "roll backwards down the tree to pull
+// the additional findings down"): with `roll` (soft nodes per step, e.g.
+// 1000,1000,1000), each position's search (the tip) is followed by searches
+// of the positions before it, one ply at a time (the last but one with the
+// first budget, ...), the table as the tip left it: each finds its successor
+// fresh in the table, so what the tip found travels down the played line, and
+// a position's label is its last such search's. With `back_pass`, after the
+// game a backward pass as gendata's (last position first, the table as the
+// game left it) overwrites the labels (today's design, for comparison). With
+// either, records are written as version 4: the main fields (score, best,
+// depth) are the final label, `nodes` everything spent on the position, and
+// the backward fields hold the tip's own search (score, best move, depth,
+// nodes): one file carries both labels (`datatext label=back` exports the
+// tip's). In check, tablebase wins and losses keep the tip's label.
+struct RescoreOptions {
+    std::string in, out;
+    std::uint64_t soft_nodes = 6000;  // round 3's budget
+    std::uint64_t hard_nodes = 48000;
+    bool soft_scale = true;
+    int hash_mb = 4;
+    std::uint64_t games = 0;  // 0 = all
+    std::vector<std::uint64_t> roll;  // the roll's soft nodes, nearest position first (hard: 8 times)
+    std::uint64_t back_pass = 0;      // an after-game backward pass's soft nodes (hard: 8 times); 0 none
+    // The tip's search as gendata's (test 191, the author, 2026-11-10: "I think it's important to get to depth 9"):
+    // its depth floor, its cheaper budget for positions the export drops (in check, a tablebase root won or lost;
+    // no floor there), and its probe limit below roots the tables don't hold (DataOptions::min_depth,
+    // drop_soft_nodes, drop_hard_nodes, tb_search). 0: none, as before.
+    int min_depth = 0;
+    std::uint64_t drop_soft_nodes = 0, drop_hard_nodes = 0;
+    int tb_search = 0;
+    // Kept-only (the author, 2026-11-15: weekly relabels of the oldest labels by the strongest teacher): only the
+    // records the export would keep, by its rule (`keep`, datatext's options as the source was exported: thinning,
+    // cap, fifty-move scale, rescale, ...) on the source's own labels, are searched. The others keep the move
+    // played and the position's facts (in check, tablebase root) and become unsearched (`unsearched`: the
+    // search's fields cleared, UNSEARCHED_SCORE). Every reader that takes labels leaves them out, and every
+    // rescore copies them unsearched: so
+    // a kept-only file rescored again (without kept_only) searches the same positions. The export of the output,
+    // with the same options, applies its filters to the new labels: the in-check, decisive and noisy-move cuts
+    // only drop; the thinning draws by position, so it repeats the first export's draws and drops more only where
+    // the new score is in a higher band; the cap then has nothing left to cut. qs_quiet and parts aren't taken.
+    // The table goes on within the game, so a searched position finds fewer of the skipped positions' entries.
+    bool kept_only = false;
+    TextOptions keep;
+    // The table's warm-up (test 210: kept-only alone left the labels 0.31 ply shallower, 1.08 times the full
+    // rescore's error against a reference): before a searched record whose previous record is unsearched, that
+    // position is searched first at these soft nodes (hard: 8 times), for the table alone. 0: none.
+    std::uint64_t warm_up = 0;
+    // Resume (the weekly relabels, multi-day runs): an output that exists goes on after its last complete game,
+    // the block a stop cut short cut off, the source's games up to there skipped (its last checked against the
+    // output's), `<out>.params` told; without it an output that exists is never overwritten.
+    bool resume = false;
+};
+std::uint64_t rescore_data(const RescoreOptions& opt, std::ostream& log);
 
 // The slices of a data set by how a game was made (datatext drop=): its
 // start, from the standard position with random plies, a Chess324

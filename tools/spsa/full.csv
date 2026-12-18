@@ -63,6 +63,8 @@ LmpMaxDepth,9,0,16,0.5,0.006
 LmpBase,461,100,2000,25,0.006
 LmpNotImprovingPct,55,10,200,4,0.006
 LmpMult,47,10,400,8,0.006
+LmpPvPct,242,50,400,15,0.006
+LmpTtPvPct,164,50,400,15,0.006
 HistPruneMaxDepth,8,0,12,0.5,0.006
 HistPruneMult,1316,0,20000,100,0.006
 FpMaxDepth,12,0,16,0.5,0.006

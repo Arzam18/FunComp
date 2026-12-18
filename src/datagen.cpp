@@ -7,6 +7,7 @@
 #include "pgn.h"
 #include "params.h"
 #include "search.h"
+#include "square_features.h"
 #include "tablebase.h"
 #include <algorithm>
 #include <array>
@@ -156,7 +157,7 @@ void write_params(const DataOptions& opt, std::uint32_t first_index) {
         << "\nrandomplies=" << opt.random_min << '-' << opt.random_max
         << "\nmaxopenscore=" << opt.max_open_score << "\nmaxplies=" << opt.max_plies
         << "\nhash=" << opt.hash_mb << "\nsyzygy=" << opt.syzygy
-        << "\nsyzygy_largest=" << tb::largest() << "\nfirst_index=" << first_index
+        << "\nsyzygy_largest=" << tb::largest() << "\ntbsearch=" << opt.tb_search << "\nfirst_index=" << first_index
         << "\nadjscore=" << opt.adj_score << "\nadjplies=" << opt.adj_plies
         << "\nadjphase=" << opt.adj_phase << "\nadjtb=" << opt.adj_tb
         << "\nadjdraw=" << opt.adj_draw_score << "\nadjdrawplies=" << opt.adj_draw_plies
@@ -480,9 +481,16 @@ std::uint64_t generate_data(const DataOptions& opt, std::ostream& log) {
             }
         }
     }
-    if (opt.share_net && nnue::active())
-        log << "info string gendata: network "
-            << (nnue::share() ? "shared between processes" : "not shared (a copy of its own)") << std::endl;
+    if (opt.share_net && nnue::active()) {
+        // A file in a header before version 6 maps its weights off a line (10-31): said, so a round started from an
+        // unpadded net shows it in every worker's first lines.
+        const bool shared = nnue::share();
+        log << "info string gendata: network " << (shared ? "shared between processes" : "not shared (a copy of its own)")
+            << (shared && !nnue::first_layer_aligned()
+                    ? ", its weights off a 64-byte line (a header before version 6: about 2% slower; tools/nnue/pad.py pads the file)"
+                    : "")
+            << std::endl;
+    }
     write_params(opt, first);
     std::ofstream out(opt.out, std::ios::binary | std::ios::app);
     if (!out) {
@@ -566,6 +574,7 @@ std::uint64_t generate_data(const DataOptions& opt, std::ostream& log) {
     };
 
     Searcher s(static_cast<std::size_t>(opt.hash_mb));
+    s.limit_tb_search(opt.tb_search);
     // Room for the random plies too: they may outnumber max_plies.
     std::vector<StateInfo> states(static_cast<std::size_t>(std::max(opt.max_plies, opt.random_max)) + 16);
     std::uint64_t written = 0, filtered = 0, discarded = 0, positions = 0;
@@ -865,7 +874,8 @@ std::uint64_t nnue_eval_data(const std::string& in, std::uint64_t max_positions,
             for (const DataRecord& r : g.records) {
                 Move m;
                 m.data = r.move;
-                if (!(r.flags & (DF_IN_CHECK | DF_MATE | DF_TB_ROOT)) && std::abs(r.score) < Searcher::DECISIVE_BOUND &&
+                if (!unsearched(r) && !(r.flags & (DF_IN_CHECK | DF_MATE | DF_TB_ROOT)) &&
+                    std::abs(r.score) < Searcher::DECISIVE_BOUND &&
                     (!max_positions || written < max_positions)) {
                     const bool white = pos.side_to_move() == Color::White;
                     const double res = g.result == DataResult::Draw ? 0.5 : (g.result == DataResult::WhiteWin) == white ? 1.0 : 0.0;
@@ -882,12 +892,99 @@ std::uint64_t nnue_eval_data(const std::string& in, std::uint64_t max_positions,
     return written;
 }
 
+// The kings' squares from the side to move (its own first; a1 = 0, not mirrored), then the number of pieces.
+static void empty_study_kings(const Position& pos, std::ostream& out) {
+    const bool white = pos.side_to_move() == Color::White;
+    const Bitboard us = pos.pieces(white ? WK : BK), them = pos.pieces(white ? BK : WK);
+    const int o = us ? std::countr_zero(us) : 0, t = them ? std::countr_zero(them) : 0;
+    out << ' ' << (white ? o : o ^ 56) << ' ' << (white ? t : t ^ 56) << ' ' << std::popcount(pos.occupied());
+}
+
+// One "emptystudy" line's inputs: family E's active inputs from the side to move, each with its switched-off change
+// when `drops` (see datagen.h).
+static void empty_study_inputs(const Position& pos, int base, bool drops, std::ostream& out) {
+    const bool white = pos.side_to_move() == Color::White;
+    std::array<Bitboard, 3> sets;
+    sqfeat::empty_control(pos, sets);
+    const int own = white ? 0 : 1;
+    for (int a = 0; a < 3; ++a)
+        for (Bitboard b = sets[a]; b; b &= b - 1) {
+            const int sq = std::countr_zero(b);
+            const int k = a == 2 ? 2 : a == own ? 0 : 1;
+            out << ' ' << k * 64 + (white ? sq : sq ^ 56);
+            if (drops) {
+                std::array<Bitboard, 3> d{};
+                d[a] = Bitboard{1} << sq;
+                out << ':' << nnue::evaluate_without_empty(pos, d) - base;
+            }
+        }
+}
+
+std::uint64_t nnue_empty_study(const std::string& in, std::uint64_t max_positions, std::ostream& out, bool fens) {
+    const bool drops = nnue::has_empty_slice();
+    if (fens) {  // a check: FENs, a line each, with the changes from switching off none of the inputs and all of them
+        std::ifstream file(in);
+        std::uint64_t n = 0;
+        for (std::string line; std::getline(file, line);) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            Position pos;
+            pos.set_fen(line);
+            const int base = evaluate(pos);
+            out << base << " 0 0.5 0";
+            empty_study_kings(pos, out);
+            out << " |";
+            empty_study_inputs(pos, base, drops, out);
+            std::array<Bitboard, 3> all;
+            sqfeat::empty_control(pos, all);
+            out << " # none " << nnue::evaluate_without_empty(pos, {}) - base << " all "
+                << nnue::evaluate_without_empty(pos, all) - base << '\n';
+            ++n;
+        }
+        return n;
+    }
+    std::uint64_t written = 0, game = 0;
+    for (const std::string& f : data_files(in)) {
+        std::ifstream file(f, std::ios::binary);
+        DataGame g;
+        while (read_game(file, g) && (!max_positions || written < max_positions)) {
+            ++game;
+            if (g.end == DataEnd::Filtered || g.result == DataResult::None) continue;
+            Position pos;
+            pos.set_fen(g.fen);
+            std::vector<StateInfo> states(g.random_moves.size() + g.records.size() + 1);
+            std::size_t made = 0;
+            for (const Move m : g.random_moves) pos.make_move(m, states[made++]);
+            for (const DataRecord& r : g.records) {
+                Move m;
+                m.data = r.move;
+                if (!unsearched(r) && !(r.flags & (DF_IN_CHECK | DF_MATE | DF_TB_ROOT)) &&
+                    std::abs(r.score) < Searcher::DECISIVE_BOUND &&
+                    (!max_positions || written < max_positions)) {
+                    const bool white = pos.side_to_move() == Color::White;
+                    const double res = g.result == DataResult::Draw ? 0.5 : (g.result == DataResult::WhiteWin) == white ? 1.0 : 0.0;
+                    const int base = evaluate(pos);
+                    out << base << ' ' << r.score << ' ' << res << ' ' << game;
+                    empty_study_kings(pos, out);
+                    out << " |";
+                    empty_study_inputs(pos, base, drops, out);
+                    out << '\n';
+                    ++written;
+                }
+                if (!is_legal_move(pos, m)) break;
+                pos.make_move(m, states[made++]);
+            }
+        }
+    }
+    return written;
+}
+
 void dump_data(const std::string& path, std::uint64_t max_games, std::ostream& out, bool back) {
     std::ifstream in(path, std::ios::binary);
     DataGame g;
     for (std::uint64_t n = 0; (!max_games || n < max_games) && read_game(in, g); ++n) {
         out << "# game worker=" << g.worker << " index=" << g.index
-            << " opening=" << (g.opening == 2 ? "reservoir" : g.opening ? "bingo" : "standard") << " start=" << g.start_index
+            << " opening=" << (g.opening == 3 ? "tree" : g.opening == 2 ? "reservoir" : g.opening ? "bingo" : "standard") << " start=" << g.start_index
             << " result=";
         static constexpr const char* RESULT[4] = {"1-0", "1/2-1/2", "0-1", "*"};
         out << RESULT[static_cast<int>(g.result) & 3] << " end=" << data_end_name(g.end)
@@ -1405,7 +1502,7 @@ std::uint64_t relabel_data(const RelabelOptions& opt, std::ostream& log) {
     // the type, pawn to king), the score (i16, side to move's), the result, the king squares and 3 spare bytes.
     static constexpr char PIECE_CHARS[2][6] = {{'P', 'N', 'B', 'R', 'Q', 'K'}, {'p', 'n', 'b', 'r', 'q', 'k'}};
     std::vector<unsigned char> block(REC * 65536);
-    std::uint64_t written = 0, kept = 0, signed_pairs = 0, same_sign = 0;
+    std::uint64_t written = 0, read = 0, kept = 0, dropped = 0, signed_pairs = 0, same_sign = 0;
     bool ok = true;
     Position pos;
     std::string fen;
@@ -1414,6 +1511,7 @@ std::uint64_t relabel_data(const RelabelOptions& opt, std::ostream& log) {
             ok = false;
             break;
         }
+        std::size_t to = 0;  // diff: the records kept, moved down over the dropped ones
         for (std::size_t at = 0; at < got; at += REC) {
             unsigned char* r = block.data() + at;
             std::uint64_t occ;
@@ -1449,31 +1547,46 @@ std::uint64_t relabel_data(const RelabelOptions& opt, std::ostream& log) {
             fen += " w - - 0 1";
             // A record that isn't a position keeps its score: the positions stay the source's.
             if (!valid || kings[0] != 1 || kings[1] != 1 || !pos.set_fen(fen)) {
+                if (opt.diff) {  // no difference to write
+                    ++dropped;
+                    continue;
+                }
                 ++kept;
+                if (to != at) std::memmove(block.data() + to, r, REC);
+                to += REC;
                 continue;
             }
             std::int16_t old_score;
             std::memcpy(&old_score, r + 24, 2);
-            const auto score = static_cast<std::int16_t>(std::clamp(nnue::evaluate(pos), -32767, 32767));
+            const int eval = nnue::evaluate(pos);
+            if (opt.diff && opt.limit > 0 && (std::abs(eval) > opt.limit || std::abs(old_score) > opt.limit)) {
+                ++dropped;
+                continue;
+            }
+            const auto score = static_cast<std::int16_t>(std::clamp(opt.diff ? eval - old_score : eval, -32767, 32767));
             std::memcpy(r + 24, &score, 2);
             if (old_score != 0 && score != 0) {
                 ++signed_pairs;
                 same_sign += (old_score > 0) == (score > 0);
             }
+            if (to != at) std::memmove(block.data() + to, r, REC);
+            to += REC;
         }
-        ok = std::fwrite(block.data(), 1, got, out) == got;
-        written += got / REC;
+        ok = std::fwrite(block.data(), 1, to, out) == to;
+        written += to / REC;
+        read += got / REC;
     }
     params::nnue_scale = saved_scale;
     std::fclose(in);
     if (std::fclose(out) != 0) ok = false;
-    if (!ok || written != size / REC)
-        return fail("a read or a write failed (the disk full?) after " + std::to_string(written) + " of " +
+    if (!ok || read != size / REC || written + dropped != read)
+        return fail("a read or a write failed (the disk full?) after " + std::to_string(read) + " of " +
                     std::to_string(size / REC) + " records");
     fs::rename(part, opt.out, ec);
     if (ec) return fail("cannot rename " + part + " to " + opt.out);
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    log << "info string relabel: " << written << " records, " << kept << " kept as they were (not a position); "
+    log << "info string relabel: " << written << " records, " << kept << " kept as they were (not a position), "
+        << dropped << " dropped (diff: not a position, or past the limit); "
         << "the new score's sign the old one's in " << std::fixed << std::setprecision(1)
         << (signed_pairs ? 100.0 * static_cast<double>(same_sign) / static_cast<double>(signed_pairs) : 0.0)
         << "%; NnueScale " << opt.scale << ", "
@@ -1481,31 +1594,301 @@ std::uint64_t relabel_data(const RelabelOptions& opt, std::ostream& log) {
     return written;
 }
 
+namespace {
+// The export's counts: why positions were left out, by the first filter each failed, and its other figures.
+struct TextCounts {
+    std::uint64_t skipped = 0, unsearched = 0, in_check = 0, decisive = 0, noisy_moves = 0, fifty = 0, thinned = 0,
+                  capped = 0, castle_window = 0;
+    std::uint64_t qs_moved = 0;     // qs_quiet: the captures raised the static eval by more than the margin
+    std::uint64_t no_backward = 0;  // with the backward label: records not searched backward
+    std::uint64_t td_backed = 0, td_reach = 0;  // backed-up labels: those with a chain, the plies they reached
+};
+// A line the export writes: the record it comes from, the text and its copies (hard examples).
+struct TextLine {
+    std::size_t record;
+    std::string line;
+    int copies;
+};
+// A game's reproducible draw in [0, 100), for the game-level selections.
+int game_draw(const DataGame& g, std::uint64_t salt) {
+    std::uint64_t h = g.seed ^ (std::uint64_t{g.worker} << 48) ^ (std::uint64_t{g.index} << 16) ^ salt;
+    return static_cast<int>(splitmix64(h) % 100);
+}
+// The game-level selections after the result and the part: which one leaves the game out.
+enum class GameCut { None, Slice, Games, Draws };
+GameCut game_cut(const DataGame& g, const TextOptions& opt) {
+    if (game_slices(g) & opt.drop) return GameCut::Slice;
+    if (opt.game_keep_pct < 100 && game_draw(g, 0xA0761D6478BD642FULL) >= opt.game_keep_pct) return GameCut::Games;
+    if (opt.draw_keep_pct < 100 && g.result == DataResult::Draw &&
+        game_draw(g, 0xE7037ED1A0B428DBULL) >= opt.draw_keep_pct)
+        return GameCut::Draws;
+    return GameCut::None;
+}
+// One game's exported lines (the filters, the thinning and the cap), in game order: datatext's rule, and a
+// kept-only rescore's choice of positions. `searcher` only for qs_quiet.
+void export_game(const DataGame& g, const TextOptions& opt, Searcher* searcher, TextCounts& c,
+                 std::vector<TextLine>& lines) {
+    static constexpr const char* RESULT[3] = {"1.0", "0.5", "0.0"};  // by DataResult
+    static const std::vector<std::uint64_t> no_history;
+    struct Kept {
+        std::uint64_t key;  // for the cap
+        std::size_t record;
+        std::string line;
+        int copies;
+    };
+    std::vector<Kept> kept;
+    std::uint64_t index = 0;
+    Position pos;
+    pos.set_fen(g.fen);
+    std::vector<StateInfo> states(g.random_moves.size() + g.records.size() + 1);
+    std::size_t made = 0;
+    for (const Move m : g.random_moves) pos.make_move(m, states[made++]);
+    // The backed-up label's inputs (TextOptions::td_lambda): every record's score as the export
+    // reads it (unscaled for the fifty-move rule at its own position) and whether it may join a chain.
+    std::vector<double> td_score;
+    std::vector<char> td_ok;
+    if (opt.td_lambda > 0 && !opt.backward) {
+        Position q;
+        q.set_fen(g.fen);
+        std::vector<StateInfo> qstates(g.random_moves.size() + g.records.size() + 1);
+        std::size_t qmade = 0;
+        for (const Move m : g.random_moves) q.make_move(m, qstates[qmade++]);
+        const int fs = opt.fifty_scale ? opt.fifty_scale : params::fifty_scale;
+        for (const DataRecord& r : g.records) {
+            long long s = r.score;
+            bool ok = !unsearched(r) && !(r.flags & DF_MATE) && std::abs(s) < opt.td_cap;
+            if (opt.unscale && fs && q.halfmove_clock() > 0) {
+                const int left = fs - q.halfmove_clock();
+                if (2 * left >= fs)
+                    s = s * fs / left;
+                else
+                    ok = false;
+            }
+            td_score.push_back(static_cast<double>(s));
+            td_ok.push_back(ok);
+            Move m;
+            m.data = r.move;
+            if (!is_legal_move(q, m)) break;
+            q.make_move(m, qstates[qmade++]);
+        }
+    }
+    // Record ri's backed-up label from its own unscaled score.
+    const auto td_label = [&](std::size_t ri) {
+        double sum = td_score[ri], weights = 1, w = 1;
+        int reach = 0;
+        for (std::size_t j = 1; j <= static_cast<std::size_t>(opt.td_plies) && ri + j < td_score.size(); ++j) {
+            const DataRecord& before = g.records[ri + j - 1];
+            if ((before.best && before.best != before.move) || !td_ok[ri + j]) break;
+            w *= opt.td_lambda;
+            sum += w * (j % 2 ? -td_score[ri + j] : td_score[ri + j]);
+            weights += w;
+            ++reach;
+        }
+        c.td_reach += static_cast<std::uint64_t>(reach);
+        c.td_backed += reach > 0;
+        return sum / weights;
+    };
+    for (std::size_t ri = 0; ri < g.records.size(); ++ri) {
+        const DataRecord& r = g.records[ri];
+        Move m;
+        m.data = r.move;
+        // The search's best move: a rescored record keeps the move played
+        // apart (version 2); otherwise they are the same move. With the
+        // backward label (TextOptions::backward), that search's move.
+        Move bm;
+        bm.data = opt.backward ? r.back_best : r.best ? r.best : r.move;
+        const bool noisy = pos.piece_at(bm.to()) != NO_PIECE || bm.is_en_passant() ||
+                           bm.promotion() != PieceType::None;
+        long long score = opt.backward ? r.back_score : r.score;
+        bool keep = true;
+        if (unsearched(r)) {  // a kept-only rescore's
+            keep = false;
+            ++c.unsearched;
+        } else if (opt.castle_clean && static_cast<int>(made) < opt.castle_clean &&
+            (pos.castling_rights() & (Position::WQ_CASTLE | Position::BQ_CASTLE))) {
+            keep = false;
+            ++c.castle_window;
+        } else if (r.flags & DF_IN_CHECK) {
+            keep = false;
+            ++c.in_check;
+        } else if (opt.backward && r.back_depth == 0) {
+            keep = false;  // not searched backward: a tablebase root won or lost, or version 3
+            ++c.no_backward;
+        } else if ((!opt.backward && (r.flags & DF_MATE)) || std::abs(score) >= Searcher::DECISIVE_BOUND) {
+            keep = false;
+            ++c.decisive;
+        } else if (opt.quiet && noisy) {
+            keep = false;
+            ++c.noisy_moves;
+        } else if (opt.qs_quiet >= 0) {
+            // What the side to move's captures alone make of the static eval (no hash, no search).
+            const int stand = searcher->root_eval(pos).static_eval;
+            if (searcher->quiescence(pos, no_history, true) - stand > opt.qs_quiet) {
+                keep = false;
+                ++c.qs_moved;
+            }
+        }
+        const int fs = opt.fifty_scale ? opt.fifty_scale : params::fifty_scale;
+        const int left = fs - pos.halfmove_clock();
+        if (keep && opt.unscale && fs && pos.halfmove_clock() > 0) {
+            if (2 * left >= fs) {
+                score = score * fs / left;
+            } else {
+                keep = false;
+                ++c.fifty;
+            }
+        }
+        if (keep && ri < td_score.size()) score = std::llround(td_label(ri));  // unscaled already, as `score`
+        if (keep && opt.rescale != 1) score = std::llround(static_cast<double>(score) * opt.rescale);
+        if (keep) {
+            // Thinning: the highest threshold reached sets the rate.
+            int rate = 1;
+            for (const TextOptions::Thin& t : opt.thin)
+                if (std::abs(score) >= t.threshold) rate = t.rate;
+            if (rate > 1) {
+                std::uint64_t h = g.seed ^ (std::uint64_t{g.worker} << 48) ^
+                                  (std::uint64_t{g.index} << 16) ^ index;
+                if (splitmix64(h) % static_cast<std::uint64_t>(rate) != 0) {
+                    keep = false;
+                    ++c.thinned;
+                }
+            }
+        }
+        if (keep) {
+            // Hard examples (scores from the side to move).
+            int copies = 1;
+            const int res = static_cast<int>(g.result);  // 0 White won, 1 draw, 2 Black won
+            const bool stm_won = (res == 0) == (pos.side_to_move() == Color::White) && res != 1;
+            const bool stm_lost = res != 1 && !stm_won;
+            if (opt.hard_score && ((score >= opt.hard_score && !stm_won) || (score <= -opt.hard_score && !stm_lost)))
+                copies = opt.hard_copies;
+            if (opt.hard_swing && ri + 2 < g.records.size() && !unsearched(g.records[ri + 2]) &&
+                std::abs(g.records[ri + 2].score) < Searcher::DECISIVE_BOUND &&
+                std::abs(g.records[ri + 2].score - r.score) >= opt.hard_swing)
+                copies = opt.hard_copies;
+            if (pos.side_to_move() == Color::Black) score = -score;
+            if (opt.blend >= 0 || opt.blend_half > 0) {
+                const double outcome = g.result == DataResult::WhiteWin ? 1.0 : g.result == DataResult::Draw ? 0.5 : 0.0;
+                const double plies_left = static_cast<double>(g.records.size() - 1 - ri);
+                const double w = opt.blend_half > 0 ? opt.blend_end / (1 + plies_left / opt.blend_half) : opt.blend;
+                const double p = std::clamp((1 - w) / (1 + std::exp(-static_cast<double>(score) / opt.blend_scale)) +
+                                                w * outcome,
+                                            1e-6, 1 - 1e-6);
+                score = std::llround(opt.blend_scale * std::log(p / (1 - p)));
+            }
+            std::ostringstream line;
+            line << pos.fen() << " | " << score << " | " << RESULT[static_cast<int>(g.result)] << '\n';
+            // The cap's key: a second hash of the position's place.
+            std::uint64_t h = (g.seed ^ (std::uint64_t{g.worker} << 48) ^ (std::uint64_t{g.index} << 16) ^
+                               index) + 0x5851F42D4C957F2DULL;
+            kept.push_back({splitmix64(h), ri, line.str(), copies});
+        } else {
+            ++c.skipped;
+        }
+        if (!is_legal_move(pos, m)) break;  // a corrupt file: stop this game cleanly
+        pos.make_move(m, states[made++]);
+        ++index;
+    }
+    // The cap: the `cap` smallest keys stay, in game order.
+    std::uint64_t limit = ~std::uint64_t{0};
+    if (opt.cap > 0 && kept.size() > static_cast<std::size_t>(opt.cap)) {
+        std::vector<std::uint64_t> keys;
+        for (const Kept& k : kept) keys.push_back(k.key);
+        std::nth_element(keys.begin(), keys.begin() + (opt.cap - 1), keys.end());
+        limit = keys[static_cast<std::size_t>(opt.cap - 1)];
+    }
+    lines.clear();
+    for (Kept& k : kept) {
+        if (k.key > limit) {
+            ++c.capped;
+            ++c.skipped;
+            continue;
+        }
+        lines.push_back({k.record, std::move(k.line), k.copies});
+    }
+}
+}  // namespace
+
 std::uint64_t rescore_data(const RescoreOptions& opt, std::ostream& log) {
-    if (std::filesystem::exists(opt.out)) {
-        log << "info string rescore: " << opt.out << " exists: never overwritten" << std::endl;
-        return 0;
+    // With resume, an output that exists goes on after its last complete game (a block cut short by a stop is cut
+    // off first); without, it is never overwritten.
+    const bool existed = std::filesystem::exists(opt.out);
+    std::uint64_t resumed = 0;
+    DataGame last_done;
+    if (existed) {
+        if (!opt.resume) {
+            log << "info string rescore: " << opt.out << " exists: never overwritten" << std::endl;
+            return 0;
+        }
+        std::ifstream prev(opt.out, std::ios::binary);
+        std::uint64_t end = 0;
+        for (DataGame pg; read_game(prev, pg);) {
+            ++resumed;
+            end = static_cast<std::uint64_t>(prev.tellg());
+            last_done = std::move(pg);
+        }
+        prev.close();
+        std::filesystem::resize_file(opt.out, end);
     }
     std::ifstream in(opt.in, std::ios::binary);
-    std::ofstream out(opt.out, std::ios::binary);
+    std::ofstream out(opt.out, std::ios::binary | std::ios::app);
     if (!in || !out) {
         log << "info string rescore: cannot read " << opt.in << " or write " << opt.out << std::endl;
         return 0;
     }
     const bool two_labels = !opt.roll.empty() || opt.back_pass;  // the final label and the tip's (version 4)
+    if (opt.kept_only && (opt.keep.qs_quiet >= 0 || opt.keep.part)) {
+        log << "info string rescore: keptonly takes neither qsquiet nor a part" << std::endl;
+        return 0;
+    }
+    // The source's games already in the output, skipped: the last must be the output's last.
     {
+        DataGame g;
+        for (std::uint64_t k = 0; k < resumed; ++k) {
+            if (!read_game(in, g)) {
+                log << "info string rescore: " << opt.in << " has fewer games than " << opt.out << ": stopped" << std::endl;
+                return 0;
+            }
+        }
+        if (resumed && (g.worker != last_done.worker || g.index != last_done.index || g.fen != last_done.fen)) {
+            log << "info string rescore: " << opt.out << " isn't a rescore of " << opt.in << ": stopped" << std::endl;
+            return 0;
+        }
+    }
+    if (existed) {
+        const std::time_t now = std::time(nullptr);
+        std::ofstream p(opt.out + ".params", std::ios::app);
+        p << "# resumed after game " << resumed << ", " << std::put_time(std::gmtime(&now), "%Y-%m-%d %H:%M UTC")
+          << ", git " << GIT_HASH << '\n';
+    } else {
         const std::time_t now = std::time(nullptr);
         std::ofstream p(opt.out + ".params");
         p << "# rescore\nsource=" << opt.in << "\ngit=" << GIT_HASH << "\nnet=" << nnue::loaded_path()
           << "\nsoftnodes=" << opt.soft_nodes << "\nhardnodes=" << opt.hard_nodes << "\nsoftscale=" << opt.soft_scale
           << "\nhash=" << opt.hash_mb << "\nroll=";
         for (std::size_t k = 0; k < opt.roll.size(); ++k) p << (k ? "," : "") << opt.roll[k];
-        p << "\nbackpass=" << opt.back_pass << "\ndate=" << std::put_time(std::gmtime(&now), "%Y-%m-%d %H:%M UTC")
-          << "\nformat_version=" << (two_labels ? BACKWARD_VERSION : FORWARD_VERSION) << "\n# search parameters\n";
+        p << "\nbackpass=" << opt.back_pass << "\nmindepth=" << opt.min_depth << "\ndropsoftnodes="
+          << opt.drop_soft_nodes << "\ndrophardnodes=" << opt.drop_hard_nodes << "\ntbsearch=" << opt.tb_search
+          << "\ndate=" << std::put_time(std::gmtime(&now), "%Y-%m-%d %H:%M UTC")
+          << "\nformat_version=" << (two_labels ? BACKWARD_VERSION : FORWARD_VERSION) << "\nkeptonly=" << opt.kept_only
+          << "\nwarmup=" << opt.warm_up;
+        if (opt.kept_only) {
+            const TextOptions& k = opt.keep;
+            p << "\nkeep=quiet:" << k.quiet << " label:" << (k.backward ? "back" : "forward") << " unscale:" << k.unscale
+              << " thin:";
+            for (std::size_t t = 0; t < k.thin.size(); ++t)
+                p << (t ? "," : "") << k.thin[t].threshold << ':' << k.thin[t].rate;
+            p << " cap:" << k.cap << " drawkeep:" << k.draw_keep_pct << " gamekeep:" << k.game_keep_pct
+              << " rescale:" << k.rescale << " fiftyscale:" << k.fifty_scale << " drop:" << k.drop
+              << " castleclean:" << k.castle_clean << " tdlambda:" << k.td_lambda << " tdplies:" << k.td_plies
+              << " tdcap:" << k.td_cap;
+        }
+        p << "\n# search parameters\n";
         for (const auto& t : params::tunables()) p << t.name << '=' << *t.value << '\n';
     }
     Searcher s(static_cast<std::size_t>(opt.hash_mb));
-    std::uint64_t games = 0, positions = 0, stubs = 0;
+    s.limit_tb_search(opt.tb_search);
+    std::uint64_t games = resumed, positions = 0, stubs = 0, left_unsearched = 0, warm_nodes = 0, warm_searches = 0;
     std::uint64_t tip_nodes = 0, roll_nodes = 0, roll_searches = 0, back_nodes = 0, back_searches = 0;
     // A later search of a record's position overwrites its label (the roll's and the backward pass's), adding its
     // nodes to the record's.
@@ -1528,7 +1911,28 @@ std::uint64_t rescore_data(const RescoreOptions& opt, std::ostream& log) {
         r.nodes = static_cast<std::uint32_t>(std::min<std::uint64_t>(std::uint64_t{r.nodes} + s.nodes(), UINT32_MAX));
         return s.nodes();
     };
-    auto keeps_tip = [](const DataRecord& r) { return (r.flags & (DF_IN_CHECK | DF_TB_WIN | DF_TB_LOSS)) != 0; };
+    auto keeps_tip = [](const DataRecord& r) {
+        return unsearched(r) || (r.flags & (DF_IN_CHECK | DF_TB_WIN | DF_TB_LOSS)) != 0;
+    };
+    // A record left unsearched: the move played and the position's own facts stay; the search's fields go.
+    auto clear_search = [](DataRecord& r) {
+        r.score = UNSEARCHED_SCORE;
+        r.flags &= DF_IN_CHECK | DF_TB_ROOT | DF_TB_WIN | DF_TB_LOSS | DF_MOP_UP;
+        r.depth = r.seldepth = 0;
+        r.nodes = 0;
+        r.tb_hits = 0;
+        r.static_eval = r.correction = r.qs_score = 0;
+        r.best = 0;
+        r.prev_score = 0;
+        r.stable = 0;
+        r.back_score = 0;
+        r.back_best = 0;
+        r.back_depth = 0;
+        r.back_nodes = 0;
+    };
+    std::vector<char> search_it;
+    TextCounts keep_counts;
+    std::vector<TextLine> keep_lines;
     DataGame g;
     while ((!opt.games || games < opt.games) && read_game(in, g)) {
         g.version = two_labels ? BACKWARD_VERSION : FORWARD_VERSION;
@@ -1548,6 +1952,17 @@ std::uint64_t rescore_data(const RescoreOptions& opt, std::ostream& log) {
             pos.make_move(m, states[made++]);
         };
         for (const Move m : g.random_moves) play(m);
+        // The records searched: every one but the unsearched; kept-only, those the export keeps of them.
+        search_it.assign(g.records.size(), 1);
+        for (std::size_t i = 0; i < g.records.size(); ++i) search_it[i] = !unsearched(g.records[i]);
+        if (opt.kept_only) {
+            std::vector<char> kept(g.records.size(), 0);
+            if (static_cast<int>(g.result) <= 2 && game_cut(g, opt.keep) == GameCut::None) {
+                export_game(g, opt.keep, nullptr, keep_counts, keep_lines);
+                for (const TextLine& l : keep_lines) kept[l.record] = 1;
+            }
+            for (std::size_t i = 0; i < g.records.size(); ++i) search_it[i] &= kept[i];
+        }
         s.new_game();
         std::vector<std::string> fens;         // each record's position, for the roll and the backward pass
         std::vector<std::size_t> key_counts;  // and its history's length
@@ -1562,10 +1977,31 @@ std::uint64_t rescore_data(const RescoreOptions& opt, std::ostream& log) {
             }
             fens.push_back(pos.fen());
             key_counts.push_back(keys.size());
+            if (!search_it[i]) {
+                clear_search(r);
+                ++left_unsearched;
+                play(played);
+                continue;
+            }
+            if (opt.warm_up && i > 0 && !search_it[i - 1]) {
+                // The position before, unsearched, searched first for the table alone (its label isn't written).
+                Position q;
+                q.set_fen(fens[i - 1]);
+                const std::vector<std::uint64_t> history(
+                    keys.begin(), keys.begin() + static_cast<std::ptrdiff_t>(key_counts[i - 1]));
+                SearchLimits limits;
+                limits.soft_nodes = opt.warm_up;
+                limits.nodes = 8 * opt.warm_up;
+                limits.soft_scale = opt.soft_scale;
+                s.search(q, limits, history, false);
+                warm_nodes += s.nodes();
+                ++warm_searches;
+            }
             Move best;
             int score = 0, tb = Searcher::NO_EVAL;
             DataRecord nr = search_record(s, pos, keys, opt.soft_nodes, opt.hard_nodes, best, score, tb,
-                                          opt.soft_scale);
+                                          opt.soft_scale, opt.drop_soft_nodes, opt.drop_hard_nodes, nullptr,
+                                          opt.min_depth);
             nr.best = best.data;
             nr.move = r.move;
             tip_nodes += nr.nodes;
@@ -1598,8 +2034,11 @@ std::uint64_t rescore_data(const RescoreOptions& opt, std::ostream& log) {
         if (games % 1000 == 0)
             log << "info string rescore: " << games << " games, " << positions << " positions" << std::endl;
     }
-    log << "info string rescore: done, " << games << " games (" << stubs << " filtered stubs copied), "
-        << positions << " positions rescored; nodes: tips " << tip_nodes << ", roll " << roll_nodes << " in "
+    log << "info string rescore: done, " << games << " games";
+    if (resumed) log << " (resumed after " << resumed << ")";
+    log << " (" << stubs << " filtered stubs copied), "
+        << positions << " positions rescored, " << left_unsearched << " left unsearched; nodes: tips " << tip_nodes
+        << ", warm-up " << warm_nodes << " in " << warm_searches << " searches, roll " << roll_nodes << " in "
         << roll_searches << " searches, backward pass " << back_nodes << " in " << back_searches << " searches"
         << std::endl;
     return games;
@@ -1634,41 +2073,25 @@ unsigned slice_bits(const std::string& names) {
 
 std::uint64_t data_text(const std::string& in, std::ostream& out, const TextOptions& opt,
                         std::ostream& log, Searcher* searcher) {
-    static constexpr const char* RESULT[3] = {"1.0", "0.5", "0.0"};  // by DataResult
-    std::uint64_t written = 0, skipped = 0;
-    // Why positions were left out, by the first filter each failed.
-    std::uint64_t in_check = 0, decisive = 0, noisy_moves = 0, fifty = 0, thinned = 0, capped = 0, castle_window = 0;
-    std::uint64_t qs_moved = 0;  // qs_quiet: the captures raised the static eval by more than the margin
+    std::uint64_t written = 0;
     if (opt.qs_quiet >= 0 && !searcher) {
         log << "info string datatext: qsquiet needs the engine's searcher" << std::endl;
         return 0;
     }
-    const std::vector<std::uint64_t> no_history;
-    std::uint64_t no_backward = 0;  // with the backward label: records not searched backward
-    std::uint64_t td_backed = 0, td_reach = 0;  // backed-up labels: those with a chain, the plies they reached
+    TextCounts c;
+    std::vector<TextLine> lines;  // one game's
     std::uint64_t draws_out = 0, games_out = 0, hard_extra = 0, sliced_out = 0, other_part = 0, unindexed = 0;
     const std::map<std::string, Cut> cuts = opt.part ? read_cuts(opt.index) : std::map<std::string, Cut>{};
-    struct Kept {
-        std::uint64_t key;  // for the cap
-        std::string line;
-        int copies;
-    };
-    std::vector<Kept> kept;  // one game's lines
-    // A game's reproducible draw in [0, 100), for the game-level selections.
-    const auto game_draw = [](const DataGame& g, std::uint64_t salt) {
-        std::uint64_t h = g.seed ^ (std::uint64_t{g.worker} << 48) ^ (std::uint64_t{g.index} << 16) ^ salt;
-        return static_cast<int>(splitmix64(h) % 100);
-    };
     for (const std::string& f : data_files(in)) {
         std::uint64_t first = 0;  // with a part: where the file's second part begins
         if (opt.part) {
-            const auto c = cuts.find(std::filesystem::path(f).stem().string());
-            if (c == cuts.end()) {
+            const auto cut = cuts.find(std::filesystem::path(f).stem().string());
+            if (cut == cuts.end()) {
                 log << "info string datatext: " << f << " has no line in " << opt.index << ": skipped" << std::endl;
                 ++unindexed;
                 continue;
             }
-            first = c->second.index;
+            first = cut->second.index;
         }
         std::ifstream file(f, std::ios::binary);
         DataGame g;
@@ -1679,201 +2102,34 @@ std::uint64_t data_text(const std::string& in, std::ostream& out, const TextOpti
                 ++other_part;
                 continue;
             }
-            if (game_slices(g) & opt.drop) {
-                ++sliced_out;
+            const GameCut gc = game_cut(g, opt);
+            if (gc != GameCut::None) {
+                ++(gc == GameCut::Slice ? sliced_out : gc == GameCut::Games ? games_out : draws_out);
                 continue;
             }
-            if (opt.game_keep_pct < 100 && game_draw(g, 0xA0761D6478BD642FULL) >= opt.game_keep_pct) {
-                ++games_out;
-                continue;
-            }
-            if (opt.draw_keep_pct < 100 && g.result == DataResult::Draw &&
-                game_draw(g, 0xE7037ED1A0B428DBULL) >= opt.draw_keep_pct) {
-                ++draws_out;
-                continue;
-            }
-            kept.clear();
-            std::uint64_t index = 0;
-            Position pos;
-            pos.set_fen(g.fen);
-            std::vector<StateInfo> states(g.random_moves.size() + g.records.size() + 1);
-            std::size_t made = 0;
-            for (const Move m : g.random_moves) pos.make_move(m, states[made++]);
-            // The backed-up label's inputs (TextOptions::td_lambda): every record's score as the export
-            // reads it (unscaled for the fifty-move rule at its own position) and whether it may join a chain.
-            std::vector<double> td_score;
-            std::vector<char> td_ok;
-            if (opt.td_lambda > 0 && !opt.backward) {
-                Position q;
-                q.set_fen(g.fen);
-                std::vector<StateInfo> qstates(g.random_moves.size() + g.records.size() + 1);
-                std::size_t qmade = 0;
-                for (const Move m : g.random_moves) q.make_move(m, qstates[qmade++]);
-                const int fs = opt.fifty_scale ? opt.fifty_scale : params::fifty_scale;
-                for (const DataRecord& r : g.records) {
-                    long long s = r.score;
-                    bool ok = !(r.flags & DF_MATE) && std::abs(s) < opt.td_cap;
-                    if (opt.unscale && fs && q.halfmove_clock() > 0) {
-                        const int left = fs - q.halfmove_clock();
-                        if (2 * left >= fs)
-                            s = s * fs / left;
-                        else
-                            ok = false;
-                    }
-                    td_score.push_back(static_cast<double>(s));
-                    td_ok.push_back(ok);
-                    Move m;
-                    m.data = r.move;
-                    if (!is_legal_move(q, m)) break;
-                    q.make_move(m, qstates[qmade++]);
-                }
-            }
-            // Record ri's backed-up label from its own unscaled score.
-            const auto td_label = [&](std::size_t ri) {
-                double sum = td_score[ri], weights = 1, w = 1;
-                int reach = 0;
-                for (std::size_t j = 1; j <= static_cast<std::size_t>(opt.td_plies) && ri + j < td_score.size(); ++j) {
-                    const DataRecord& before = g.records[ri + j - 1];
-                    if ((before.best && before.best != before.move) || !td_ok[ri + j]) break;
-                    w *= opt.td_lambda;
-                    sum += w * (j % 2 ? -td_score[ri + j] : td_score[ri + j]);
-                    weights += w;
-                    ++reach;
-                }
-                td_reach += static_cast<std::uint64_t>(reach);
-                td_backed += reach > 0;
-                return sum / weights;
-            };
-            for (std::size_t ri = 0; ri < g.records.size(); ++ri) {
-                const DataRecord& r = g.records[ri];
-                Move m;
-                m.data = r.move;
-                // The search's best move: a rescored record keeps the move played
-                // apart (version 2); otherwise they are the same move. With the
-                // backward label (TextOptions::backward), that search's move.
-                Move bm;
-                bm.data = opt.backward ? r.back_best : r.best ? r.best : r.move;
-                const bool noisy = pos.piece_at(bm.to()) != NO_PIECE || bm.is_en_passant() ||
-                                   bm.promotion() != PieceType::None;
-                long long score = opt.backward ? r.back_score : r.score;
-                bool keep = true;
-                if (opt.castle_clean && static_cast<int>(made) < opt.castle_clean &&
-                    (pos.castling_rights() & (Position::WQ_CASTLE | Position::BQ_CASTLE))) {
-                    keep = false;
-                    ++castle_window;
-                } else if (r.flags & DF_IN_CHECK) {
-                    keep = false;
-                    ++in_check;
-                } else if (opt.backward && r.back_depth == 0) {
-                    keep = false;  // not searched backward: a tablebase root won or lost, or version 3
-                    ++no_backward;
-                } else if ((!opt.backward && (r.flags & DF_MATE)) || std::abs(score) >= Searcher::DECISIVE_BOUND) {
-                    keep = false;
-                    ++decisive;
-                } else if (opt.quiet && noisy) {
-                    keep = false;
-                    ++noisy_moves;
-                } else if (opt.qs_quiet >= 0) {
-                    // What the side to move's captures alone make of the static eval (no hash, no search).
-                    const int stand = searcher->root_eval(pos).static_eval;
-                    if (searcher->quiescence(pos, no_history, true) - stand > opt.qs_quiet) {
-                        keep = false;
-                        ++qs_moved;
-                    }
-                }
-                const int fs = opt.fifty_scale ? opt.fifty_scale : params::fifty_scale;
-                const int left = fs - pos.halfmove_clock();
-                if (keep && opt.unscale && fs && pos.halfmove_clock() > 0) {
-                    if (2 * left >= fs) {
-                        score = score * fs / left;
-                    } else {
-                        keep = false;
-                        ++fifty;
-                    }
-                }
-                if (keep && ri < td_score.size()) score = std::llround(td_label(ri));  // unscaled already, as `score`
-                if (keep && opt.rescale != 1) score = std::llround(static_cast<double>(score) * opt.rescale);
-                if (keep) {
-                    // Thinning: the highest threshold reached sets the rate.
-                    int rate = 1;
-                    for (const TextOptions::Thin& t : opt.thin)
-                        if (std::abs(score) >= t.threshold) rate = t.rate;
-                    if (rate > 1) {
-                        std::uint64_t h = g.seed ^ (std::uint64_t{g.worker} << 48) ^
-                                          (std::uint64_t{g.index} << 16) ^ index;
-                        if (splitmix64(h) % static_cast<std::uint64_t>(rate) != 0) {
-                            keep = false;
-                            ++thinned;
-                        }
-                    }
-                }
-                if (keep) {
-                    // Hard examples (scores from the side to move).
-                    int copies = 1;
-                    const int res = static_cast<int>(g.result);  // 0 White won, 1 draw, 2 Black won
-                    const bool stm_won = (res == 0) == (pos.side_to_move() == Color::White) && res != 1;
-                    const bool stm_lost = res != 1 && !stm_won;
-                    if (opt.hard_score && ((score >= opt.hard_score && !stm_won) || (score <= -opt.hard_score && !stm_lost)))
-                        copies = opt.hard_copies;
-                    if (opt.hard_swing && ri + 2 < g.records.size() &&
-                        std::abs(g.records[ri + 2].score) < Searcher::DECISIVE_BOUND &&
-                        std::abs(g.records[ri + 2].score - r.score) >= opt.hard_swing)
-                        copies = opt.hard_copies;
-                    if (pos.side_to_move() == Color::Black) score = -score;
-                    if (opt.blend >= 0) {
-                        const double outcome = g.result == DataResult::WhiteWin ? 1.0 : g.result == DataResult::Draw ? 0.5 : 0.0;
-                        const double p = std::clamp((1 - opt.blend) / (1 + std::exp(-static_cast<double>(score) / opt.blend_scale)) +
-                                                        opt.blend * outcome,
-                                                    1e-6, 1 - 1e-6);
-                        score = std::llround(opt.blend_scale * std::log(p / (1 - p)));
-                    }
-                    std::ostringstream line;
-                    line << pos.fen() << " | " << score << " | " << RESULT[static_cast<int>(g.result)] << '\n';
-                    // The cap's key: a second hash of the position's place.
-                    std::uint64_t h = (g.seed ^ (std::uint64_t{g.worker} << 48) ^ (std::uint64_t{g.index} << 16) ^
-                                       index) + 0x5851F42D4C957F2DULL;
-                    kept.push_back({splitmix64(h), line.str(), copies});
-                } else {
-                    ++skipped;
-                }
-                if (!is_legal_move(pos, m)) break;  // a corrupt file: stop this game cleanly
-                pos.make_move(m, states[made++]);
-                ++index;
-            }
-            // The cap: the `cap` smallest keys stay, in game order.
-            std::uint64_t limit = ~std::uint64_t{0};
-            if (opt.cap > 0 && kept.size() > static_cast<std::size_t>(opt.cap)) {
-                std::vector<std::uint64_t> keys;
-                for (const Kept& k : kept) keys.push_back(k.key);
-                std::nth_element(keys.begin(), keys.begin() + (opt.cap - 1), keys.end());
-                limit = keys[static_cast<std::size_t>(opt.cap - 1)];
-            }
-            for (const Kept& k : kept) {
-                if (k.key > limit) {
-                    ++capped;
-                    ++skipped;
-                    continue;
-                }
-                for (int c = 0; c < k.copies; ++c) out << k.line;
+            export_game(g, opt, searcher, c, lines);
+            for (const TextLine& k : lines) {
+                for (int n = 0; n < k.copies; ++n) out << k.line;
                 ++written;
                 hard_extra += static_cast<std::uint64_t>(k.copies - 1);
             }
         }
     }
-    log << "info string datatext: wrote " << written << " positions, left out " << skipped
-        << " (in check " << in_check << ", mate or tablebase score " << decisive
-        << ", noisy best move " << noisy_moves << ", fifty-move clock " << fifty << ", thinned "
-        << thinned << ", capped " << capped << "); drawn games left out " << draws_out
+    log << "info string datatext: wrote " << written << " positions, left out " << c.skipped
+        << " (in check " << c.in_check << ", mate or tablebase score " << c.decisive
+        << ", noisy best move " << c.noisy_moves << ", fifty-move clock " << c.fifty << ", thinned "
+        << c.thinned << ", capped " << c.capped << "); drawn games left out " << draws_out
         << ", games left out " << games_out << ", extra copies of hard examples " << hard_extra
-        << ", castling window " << castle_window << ", games of dropped slices " << sliced_out
+        << ", castling window " << c.castle_window << ", games of dropped slices " << sliced_out
         << ", games of the other part " << other_part << ", files without an index line " << unindexed;
-    if (opt.backward) log << "; the backward label: records without one " << no_backward;
+    if (c.unsearched) log << "; unsearched records (a kept-only rescore's) " << c.unsearched;
+    if (opt.backward) log << "; the backward label: records without one " << c.no_backward;
     if (opt.td_lambda > 0 && !opt.backward)
-        log << "; backed up (lambda " << opt.td_lambda << ", up to " << opt.td_plies << " plies): " << td_backed
+        log << "; backed up (lambda " << opt.td_lambda << ", up to " << opt.td_plies << " plies): " << c.td_backed
             << " labels, " << std::fixed << std::setprecision(2)
-            << (td_backed ? static_cast<double>(td_reach) / static_cast<double>(td_backed) : 0.0)
+            << (c.td_backed ? static_cast<double>(c.td_reach) / static_cast<double>(c.td_backed) : 0.0)
             << " plies on average" << std::defaultfloat;
-    if (opt.qs_quiet >= 0) log << "; not quiet by quiescence (margin " << opt.qs_quiet << ") " << qs_moved;
+    if (opt.qs_quiet >= 0) log << "; not quiet by quiescence (margin " << opt.qs_quiet << ") " << c.qs_moved;
     log << std::endl;
     return written;
 }

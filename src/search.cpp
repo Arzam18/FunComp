@@ -1,4 +1,5 @@
 #include "search.h"
+#include "eval_count.h"
 #include "cont_log.h"
 #include "tree_sample.h"
 #include "eval.h"
@@ -21,7 +22,8 @@
 void TranspositionTable::resize(std::size_t megabytes) {
     const std::size_t want = (megabytes << 20) / sizeof(Cluster);
     size_ = want ? std::bit_floor(want) : 1;
-    clusters_ = std::make_unique<Cluster[]>(size_);  // all entries empty
+    nnue::LineVector<Cluster>().swap(clusters_);  // the old table freed first
+    clusters_ = nnue::LineVector<Cluster>(size_);  // all entries empty
     mask_ = size_ - 1;
 }
 
@@ -673,14 +675,23 @@ bool Searcher::is_draw(const Position& pos) const {
 
     // keys_.back() is the position one ply ago. The same side is to move
     // every second ply, and nothing before the last capture or pawn move
-    // (the halfmove clock) can repeat. A single repetition inside the tree
-    // is scored as a draw, the usual simplification: if repeating is good
-    // for one side, the opponent would repeat again.
+    // (the halfmove clock) can repeat. A single repetition of the root or of
+    // a position after it is scored as a draw, the usual simplification: if
+    // repeating is good for one side, it would repeat again. Before the root
+    // that argument fails: the moves that left those positions were the
+    // players', not this search's, and either side may choose otherwise this
+    // time. So a position of the game before the root is a draw only at its
+    // third occurrence, as the rules have it (params::rep_game_third).
     const std::uint64_t key = pos.key();
     const int n = static_cast<int>(keys_.size());
     const int limit = std::min(pos.halfmove_clock(), n - static_cast<int>(null_barrier_));
-    for (int d = 4; d <= limit; d += 2)
-        if (keys_[static_cast<std::size_t>(n - d)] == key) return true;
+    for (int d = 4; d <= limit; d += 2) {
+        if (keys_[static_cast<std::size_t>(n - d)] != key) continue;
+        if (n - d >= static_cast<int>(root_index_) || !params::rep_game_third) return true;
+        for (d += 2; d <= limit; d += 2)  // an earlier occurrence still: this one is the third
+            if (keys_[static_cast<std::size_t>(n - d)] == key) return true;
+        return false;
+    }
     return false;
 }
 
@@ -700,10 +711,14 @@ void Searcher::setup_tablebases(const Position& pos, bool use_dtz) {
     tb_pieces_ = std::min(tb::largest(), tb::probe_limit);
     root_moves_.clear();
     root_tb_score_ = NO_EVAL;
+    const int pieces = std::popcount(pos.occupied());
+    // A root bigger than the tables: the largest tables are read at random,
+    // and a search below it reaching them would fill memory with their pages
+    // (limit_tb_search).
+    if (pieces > tb_pieces_ && tb_search_pieces_) tb_pieces_ = std::min(tb_pieces_, tb_search_pieces_);
     // Not for an illegal root (the side that just moved in check), which
     // Fathom doesn't survive; a GUI might send one.
-    if (!tb_pieces_ || pos.castling_rights() ||
-        std::popcount(pos.occupied()) > tb_pieces_ ||
+    if (!tb_pieces_ || pos.castling_rights() || pieces > tb_pieces_ ||
         pos.in_check(opposite(pos.side_to_move())))
         return;
 
@@ -737,6 +752,9 @@ void Searcher::begin_search(const Position& pos, const SearchLimits& limits) {
     // tens of milliseconds (cold tables, a busy disk), and with threads
     // this runs before search() does.
     start_ = Clock::now();
+#ifdef EVAL_COUNT
+    eval_count::root(pos);
+#endif
     prune::init();  // the tables it fills are shared by all threads
     tt_.new_search();
     if (params::pure_search) {  // the evaluation alone: no tablebase verdicts
@@ -760,10 +778,12 @@ void Searcher::apply_frame_limits(const Position& pos, SearchLimits& limits) {
     if (!params::frame_soft_nodes || !limits.nodes || limits.soft_nodes) return;
     limits.soft_nodes = static_cast<std::uint64_t>(params::frame_soft_nodes);
     limits.soft_scale = params::frame_soft_scale != 0;
+    if (params::frame_min_depth) limits.min_depth = params::frame_min_depth;  // datagen's depth floor
     if (!params::frame_drop_soft_nodes) return;
     const bool in_check = pos.in_check(pos.side_to_move());
     const int verdict = in_check ? NO_EVAL : tablebase_verdict(pos, limits);
     if (in_check || (verdict != NO_EVAL && verdict != 0)) {
+        limits.min_depth = 0;  // as datagen: the dropped positions get no floor
         limits.soft_nodes = static_cast<std::uint64_t>(params::frame_drop_soft_nodes);
         if (params::frame_drop_hard_nodes) limits.nodes = static_cast<std::uint64_t>(params::frame_drop_hard_nodes);
     }
@@ -831,6 +851,32 @@ void Searcher::drop_cont_nodes(std::size_t keep) {
         cont_open_.pop_back();
     }
 }
+
+// Tree tags (tree_tag.h, tree_sample.h): at an evaluation read, the coin, and if it falls the node's context.
+void Searcher::tag_open(char kind, const Position& pos, int depth, int ply, int raw_eval, int corr, int eval,
+                        int alpha, int beta, int node_type, int tt_bound, int tt_depth, bool eval_tt, bool improving,
+                        bool tt_pv) {
+    TreeTag& t = *cur_tag_;
+    if (!tree_tags_->draw(kind, depth, t.prob)) return;
+    t.on = true;
+    t.kind = kind;
+    t.node_type = static_cast<std::uint8_t>(node_type);
+    t.flags = static_cast<std::uint8_t>((eval_tt ? TF_EVAL_TT : 0) | (improving ? TF_IMPROVING : 0) |
+                                        (null_barrier_ != 0 ? TF_UNDER_NULL : 0) | (tt_pv ? TF_TT_PV : 0));
+    t.depth = depth;
+    t.ply = ply;
+    t.raw_eval = raw_eval;
+    t.correction = corr;
+    t.eval = eval;
+    t.alpha = alpha;
+    t.beta = beta;
+    t.tt_bound = static_cast<std::uint8_t>(tt_bound);
+    t.tt_depth = tt_depth;
+    t.key = pos.key();
+    tree_board_record(pos, t.board);
+}
+
+void Searcher::tag_finish(TreeTag& tag, int score) { tree_tags_->add(tag, score, nodes_ - tag.nodes_start); }
 
 // Continuation logging's records (cont_log.h), out of line: the search
 // only tests a pointer while logging is off.
@@ -963,7 +1009,7 @@ void Searcher::verify_pruned_move(Position& pos, Move m, prune::Heuristic h, int
     stack_[static_cast<std::size_t>(ply + 1)].extensions = stack_[static_cast<std::size_t>(ply)].extensions;
     stack_[static_cast<std::size_t>(ply + 1)].doubles = stack_[static_cast<std::size_t>(ply)].doubles;
     pos.make_move(m, st);
-    eval_.push(st.changes);
+    eval_.push(st.changes, pos);
     const int score = -negamax(pos, depth - 1, -alpha - 1, -alpha, ply + 1, true);
     eval_.pop();
     pos.unmake_move(m, st);
@@ -975,9 +1021,48 @@ void Searcher::verify_pruned_move(Position& pos, Move m, prune::Heuristic h, int
 // ---------------------------------------------------------------------------
 // Alpha-beta
 
-int Searcher::qsearch(Position& pos, int alpha, int beta, int ply) {
+#ifdef CONT_LOG
+// negamax and qsearch: in a research build with tree tags on (set_tree_tags), each node owns a TreeTag while its
+// body runs (cur_tag_, restored on the way out, so a decision always reaches its own node's tag); a sampled one is
+// written when the node ends, with its score, bound and subtree. Otherwise they only forward (always inlined).
+[[gnu::always_inline]] inline int Searcher::qsearch(Position& pos, int alpha, int beta, int ply) {
+    if (!CONT_LOG_BUILD || !tree_tags_) return qsearch_body(pos, alpha, beta, ply);
+    TreeTag tag;
+    tag.alpha_in = alpha;
+    tag.beta_in = beta;
+    tag.nodes_start = nodes_;
+    TreeTag* const saved = std::exchange(cur_tag_, &tag);
+    const int v = qsearch_body(pos, alpha, beta, ply);
+    cur_tag_ = saved;
+    if (tag.on && !stopped_) tag_finish(tag, v);
+    return v;
+}
+
+[[gnu::always_inline]] inline int Searcher::negamax(Position& pos, int depth, int alpha, int beta, int ply,
+                                                     bool cut_node) {
+    if (!CONT_LOG_BUILD || !tree_tags_) return negamax_body(pos, depth, alpha, beta, ply, cut_node);
+    TreeTag tag;
+    tag.alpha_in = alpha;
+    tag.beta_in = beta;
+    tag.nodes_start = nodes_;
+    TreeTag* const saved = std::exchange(cur_tag_, &tag);
+    const int v = negamax_body(pos, depth, alpha, beta, ply, cut_node);
+    cur_tag_ = saved;
+    if (tag.on && !stopped_) tag_finish(tag, v);
+    return v;
+}
+#define FUNCOMP_QSEARCH qsearch_body
+#define FUNCOMP_NEGAMAX negamax_body
+#else  // a release build: the bodies are the functions themselves
+#define FUNCOMP_QSEARCH qsearch
+#define FUNCOMP_NEGAMAX negamax
+#endif
+
+int Searcher::FUNCOMP_QSEARCH(Position& pos, int alpha, int beta, int ply) {
     if (should_stop()) return 0;
     seldepth_ = std::max(seldepth_, ply);
+    // Quiescence at a node's own ply is that node's (test 193's subtree mode).
+    if (CONT_LOG_BUILD && tree_sample_) tree_sample_->enter(ply, true);
     if (ply >= MAX_PLY - 1) return eval_.evaluate(pos);
 
     const bool pv_node = beta - alpha > 1;
@@ -1036,6 +1121,15 @@ int Searcher::qsearch(Position& pos, int alpha, int beta, int ply) {
         best = pure        ? raw_eval
                : qs_plain_ ? corrected_eval(pos, raw_eval, correction(pos, -1))
                            : sharpen_eval(corrected_eval(pos, raw_eval, correction(pos, -1)), tt_score, tt_bound);
+        if (CONT_LOG_BUILD && cur_tag_ && !verify_depth_) {
+            const int qcorr = pure || qs_plain_ ? 0 : corrected_eval(pos, raw_eval, correction(pos, -1)) - raw_eval;
+            tag_open('q', pos, 0, ply, raw_eval, qcorr, best, alpha, beta, pv_node ? 0 : 2, tt_bound, tt_depth,
+                     tt_eval != NO_EVAL, false, tt_pv);
+            if (cur_tag_->on) {
+                cur_tag_->stand_pat = static_cast<std::int16_t>(std::clamp(best - beta, -32000, 32000));
+                cur_tag_->stand_pat_cut = best >= beta;
+            }
+        }
         if (best >= beta) {
             const int firm = pure ? best : fail_firm(best, beta, params::ff_stand_pat_pct);
             count_feature(prune::FailFirm, firm != best);
@@ -1086,6 +1180,7 @@ int Searcher::qsearch(Position& pos, int alpha, int beta, int ply) {
                 const int optimistic =
                     ctx.static_eval + ORDER_VALUE[type_of(victim)] + params::qs_delta_margin;
                 count_tried(prune::QsDelta);
+                if (CONT_LOG_BUILD && cur_tag_) tag_distance(prune::QsDelta, alpha - optimistic);
                 if (optimistic <= alpha) {
                     if (!have_check_info) {
                         check_info = pos.check_info();
@@ -1134,7 +1229,7 @@ int Searcher::qsearch(Position& pos, int alpha, int beta, int ply) {
         StateInfo st;
         pos.make_move(m, st);
         tt_.prefetch(tt_key(pos));
-        eval_.push(st.changes);
+        eval_.push(st.changes, pos);
         const int score = -qsearch(pos, -beta, -alpha, ply + 1);
         eval_.pop();
         pos.unmake_move(m, st);
@@ -1190,7 +1285,7 @@ int Searcher::probcut(Position& pos, int depth, int pc_beta, int eval, Move tt_m
         stack_[static_cast<std::size_t>(ply + 1)].doubles = ss.doubles;
         pos.make_move(m, st);
         tt_.prefetch(tt_key(pos));
-        eval_.push(st.changes);
+        eval_.push(st.changes, pos);
         int v = -qsearch(pos, -pc_beta, -pc_beta + 1, ply + 1);
         if (v >= pc_beta && !stopped_)
             v = -negamax(pos, depth - params::probcut_reduction, -pc_beta, -pc_beta + 1, ply + 1,
@@ -1210,7 +1305,7 @@ int Searcher::probcut(Position& pos, int depth, int pc_beta, int eval, Move tt_m
 // `cut_node` is the expectation that a non-PV node fails high (a "cut"
 // node) rather than low (an "all" node): the children of an all node are
 // expected to be cut nodes, and the first child of a cut node an all node.
-int Searcher::negamax(Position& pos, int depth, int alpha, int beta, int ply, bool cut_node) {
+int Searcher::FUNCOMP_NEGAMAX(Position& pos, int depth, int alpha, int beta, int ply, bool cut_node) {
     if (should_stop()) return 0;
     seldepth_ = std::max(seldepth_, ply);
 
@@ -1220,6 +1315,9 @@ int Searcher::negamax(Position& pos, int depth, int alpha, int beta, int ply, bo
     StackEntry& ss = stack_[static_cast<std::size_t>(ply)];
     const bool no_prune = std::exchange(ss.no_prune, false);
     const Move excluded = ss.excluded;  // set by a singular-extension probe
+    // Test 193's subtree mode: where an anchor's subtree ends (a singular probe or a verification re-enters the
+    // same node).
+    if (CONT_LOG_BUILD && tree_sample_) tree_sample_->enter(ply, excluded != Move{} || verify_depth_ > 0);
     ss.threat = Move{};
     ss.threat_score = NO_EVAL;
     if (!root && is_draw(pos)) return 0;
@@ -1392,6 +1490,13 @@ int Searcher::negamax(Position& pos, int depth, int alpha, int beta, int ply, bo
                      (pv_node || cut_node);
     if (!root && !probing && depth >= params::iir_min_depth) count_feature(prune::IIR, iir);
 
+    // Tree tags (tree_tag.h): a main-search read, not the root, a singular probe, in check or a verification.
+    if (CONT_LOG_BUILD && cur_tag_ && !root && !in_check && !probing && !verify_depth_) {
+        tag_open('m', pos, depth, ply, raw_eval, corr, eval, alpha, beta, pv_node ? 0 : cut_node ? 1 : 2, tt_bound,
+                 tt_depth, tt_eval != NO_EVAL, ctx.improving, ss.tt_pv);
+        if (cur_tag_->on && iir) cur_tag_->flags |= TF_IIR;
+    }
+
     // Continuation logging (cont_log.h): a sampled node records its moves.
     // Nodes that end before their move loop (node-level pruning, a hash or
     // tablebase cut) write nothing; they never ask the question.
@@ -1442,6 +1547,7 @@ int Searcher::negamax(Position& pos, int depth, int alpha, int beta, int ply, bo
         // shallow search is very unlikely to bring it back below.
         if (depth <= params::rfp_max_depth && std::abs(beta) < DECISIVE_BOUND) {
             count_tried(prune::RFP);
+            if (CONT_LOG_BUILD && cur_tag_) tag_distance(prune::RFP, eval - prune::rfp_margin(ctx) - beta);
             if (eval - prune::rfp_margin(ctx) >= beta) {
                 count_fired(prune::RFP);
                 if (sample_verify())
@@ -1459,6 +1565,8 @@ int Searcher::negamax(Position& pos, int depth, int alpha, int beta, int ply, bo
         // a mate is no proof that the node can't.
         if (depth <= params::razor_max_depth && std::abs(alpha) < DECISIVE_BOUND) {
             count_tried(prune::Razor);
+            if (CONT_LOG_BUILD && cur_tag_)
+                tag_distance(prune::Razor, alpha - (eval + prune::razor_margin(ctx)));
             if (eval + prune::razor_margin(ctx) < alpha) {
                 const int v = qsearch(pos, alpha, alpha + 1, ply);
                 if (stopped_) return 0;
@@ -1480,13 +1588,14 @@ int Searcher::negamax(Position& pos, int depth, int alpha, int beta, int ply, bo
             ply > 0 && stack_[static_cast<std::size_t>(ply - 1)].move != Move{} &&
             pos.has_non_pawn_material(pos.side_to_move())) {
             count_tried(prune::NullMove);
+            if (CONT_LOG_BUILD && cur_tag_) tag_distance(prune::NullMove, eval - beta);
             const int r = std::max(prune::nmp_reduction(ctx), 0);
 
             StateInfo st;
             keys_.push_back(pos.key());
             pos.make_null_move(st);
             tt_.prefetch(tt_key(pos));
-            eval_.push(st.changes);
+            eval_.push_null();
             ss.move = Move{};
             ss.piece = NO_PIECE;
             ss.quiet = false;
@@ -1697,6 +1806,8 @@ int Searcher::negamax(Position& pos, int depth, int alpha, int beta, int ply, bo
                 // alpha from this static eval.
                 if (ctx.lmr_depth <= params::fp_max_depth && !ctx.gives_check) {
                     count_tried(prune::Futility);
+                    if (CONT_LOG_BUILD && cur_tag_)
+                        tag_distance(prune::Futility, alpha - (eval + prune::futility_margin(ctx)));
                     if (eval + prune::futility_margin(ctx) <= alpha) {
                         count_fired(prune::Futility);
                         if (cn) ++pruned[2];
@@ -1749,8 +1860,11 @@ int Searcher::negamax(Position& pos, int depth, int alpha, int beta, int ply, bo
             const int child_cutoffs = ss.child_cutoffs;
             const int threat_score = ss.threat_score;
             ss.excluded = m;
-            const int v = negamax(pos, (depth - 1) * params::se_probe_depth_pct / 100, s_beta - 1,
-                                  s_beta, ply, cut_node);
+            // At least a ply: at depth 0 the probe would drop into quiescence, which doesn't
+            // leave the move out (and can cut on this node's own hash entry). Reached only at
+            // the tuning ranges' low ends (SeMinDepth 4 with SeProbeDepthPct under 34).
+            const int probe_depth = std::max((depth - 1) * params::se_probe_depth_pct / 100, 1);
+            const int v = negamax(pos, probe_depth, s_beta - 1, s_beta, ply, cut_node);
             ss.excluded = Move{};
             ss.threat = threat;
             ss.threat_score = threat_score;
@@ -1797,7 +1911,7 @@ int Searcher::negamax(Position& pos, int depth, int alpha, int beta, int ply, bo
         const std::uint64_t nodes_before = nodes_;
         pos.make_move(m, st, any_check);
         tt_.prefetch(tt_key(pos));
-        eval_.push(st.changes);
+        eval_.push(st.changes, pos);
         ++searched;
 
         // Principal variation search: the first move gets the full window.
@@ -2078,6 +2192,7 @@ int Searcher::quiescence(Position& pos, const std::vector<std::uint64_t>& histor
     eval_.reset(pos);
     for (auto& e : stack_) e = StackEntry{};
     keys_ = history;
+    root_index_ = history.size();
     null_barrier_ = 0;
     verify_depth_ = 0;
     tb_pieces_ = 0;  // the score of the position's captures, not a tablebase verdict
@@ -2097,15 +2212,16 @@ Move Searcher::search(Position& pos, const SearchLimits& limits,
     eval_.reset(pos);
     for (auto& e : stack_) e = StackEntry{};
     keys_ = history;
+    root_index_ = history.size();
     keys_.reserve(history.size() + MAX_PLY);
     null_barrier_ = 0;
     verify_depth_ = 0;
     last_score_ = 0;
     iterations_.clear();
     set_time_limits(pos, limits);
-    limit_base_ms_ = 0;
     // Pondering: the limits wait for the ponderhit (check_ponderhit).
     pondering_ = limits.ponder;
+    stop_on_ponderhit_ = false;
     if (pondering_) {
         ponder_soft_ms_ = soft_ms_;
         ponder_hard_ms_ = hard_ms_;
@@ -2203,6 +2319,10 @@ Move Searcher::search(Position& pos, const SearchLimits& limits,
                 // GUI saw. The rest of the line comes from the hash table,
                 // where the partial iteration left it.
                 if (verbose) report(depth, root_best_score_, reported_line(pos, best, depth));
+            } else if (verbose && depth > 1 && best != Move{}) {
+                // The last completed iteration again, with the nodes and time at the stop: a GUI's per-move node
+                // count is then the search's own (fastchess's n=, which tree-tag replays search to; 11-28).
+                report(depth - 1, prev_score, reported_line(pos, best, depth - 1));
             }
             break;
         }
@@ -2244,10 +2364,13 @@ Move Searcher::search(Position& pos, const SearchLimits& limits,
         // held for several iterations, less; so does a best move that took
         // most of the search's nodes. With soft_scale, a soft node limit is
         // scaled the same way (data generation: the nodes go where the
-        // position is unsettled).
+        // position is unsettled). While pondering, the soft limit waiting for
+        // the ponderhit is applied the same way: an iteration that would stop
+        // the search on the clock stops it at the hit (check_ponderhit).
         check_ponderhit();
+        if (stopped_) break;  // the ponderhit, after such an iteration
         const bool scaled_nodes = limits.soft_nodes && limits.soft_scale;
-        if (soft_ms_ || scaled_nodes) {
+        if (soft_ms_ || (pondering_ && ponder_soft_ms_) || scaled_nodes) {
             stability = best == prev_best ? stability + 1 : 0;
             prev_best = best;
             const int drop = depth > 1 ? std::max(score_before - score, 0) : 0;
@@ -2268,12 +2391,15 @@ Move Searcher::search(Position& pos, const SearchLimits& limits,
                     // Acted: the node share changed whether this iteration stops.
                     const long long elapsed = elapsed_ms();
                     auto stops = [&](long long p) {
-                        return elapsed >= std::min(limit_base_ms_ + soft_ms_ * p / 100, hard_ms_);
+                        return elapsed >= std::min(soft_ms_ * p / 100, hard_ms_);
                     };
                     count_feature(prune::TmNodes, stops(pct) != stops(pct_before_nodes));
                 }
             }
-            if (soft_ms_ && elapsed_ms() >= std::min(limit_base_ms_ + soft_ms_ * pct / 100, hard_ms_)) break;
+            if (soft_ms_ && elapsed_ms() >= std::min(soft_ms_ * pct / 100, hard_ms_)) break;
+            if (pondering_ && ponder_soft_ms_ &&
+                elapsed_ms() >= std::min(ponder_soft_ms_ * pct / 100, ponder_hard_ms_))
+                stop_on_ponderhit_ = true;
             if (scaled_nodes && depth >= limits.min_depth &&
                 nodes_ >= limits.soft_nodes * static_cast<std::uint64_t>(pct) / 100)
                 break;

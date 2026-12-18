@@ -5,7 +5,7 @@
 // per view (predicate x 2 + the pawn is the other side's) x 64 + square, in
 // the view's orientation and mirroring.
 
-use crate::{pairs, squares};
+use crate::{material, pairs, squares};
 
 use bullet_lib::game::{
     formats::bulletformat::ChessBoard,
@@ -14,6 +14,29 @@ use bullet_lib::game::{
 
 pub const PREDICATES: usize = 11;
 pub const PAWN_FEATURES: usize = PREDICATES * 2 * 64;
+/// Active predicates a view at most (src/pawn_features.h MAX_ACTIVE).
+pub const PAWN_MAX: usize = PREDICATES * 16;
+
+/// The pawn predicates as a side-input set (the pawn slice, --pawn-slice: sides.rs), both views: the full-width
+/// inputs' numbering (predicate x 2 + the pawn is the other side's) x 64 + square in the view's orientation and
+/// mirroring, as WithExtras numbers them.
+pub fn slice_features(pos: &ChessBoard, flips: [usize; 2], mut f: impl FnMut(usize, usize)) {
+    predicates(pos, |p, c, s| f((p * 2 + c) * 64 + (s ^ flips[0]), (p * 2 + (1 - c)) * 64 + ((s ^ 56) ^ flips[1])));
+}
+
+/// Prints a position's pawn-slice inputs, both views, each sorted, as the engine's nnueinputs prints them.
+pub fn print_slice(fen: &str, mirrored: bool) {
+    let board = crate::kingstate::parse(&format!("{fen} | 0 | 0.5")).expect("bad FEN");
+    let (mut stm, mut ntm) = (Vec::new(), Vec::new());
+    slice_features(&board, crate::sideblock::flips(&board, mirrored), |a, b| {
+        stm.push(a);
+        ntm.push(b);
+    });
+    stm.sort_unstable();
+    ntm.sort_unstable();
+    let join = |v: &[usize]| v.iter().map(|x| format!(" {x}")).collect::<String>();
+    println!("pawns stm{}\npawns ntm{}", join(&stm), join(&ntm));
+}
 
 const FILE_A: u64 = 0x0101_0101_0101_0101;
 
@@ -156,6 +179,25 @@ pub struct WithExtras<B> {
     pub line_control: bool,
     pub mobility: bool,
     pub passers: bool,
+    pub threatened: bool,
+    /// Piece states (squares.rs piece_states; header version 7, the second feature word's bit 0), after the square
+    /// families and before family L.
+    pub piece_states: bool,
+    /// Family R (squares.rs relations; the second feature word's bits 1-3 and 5, 0 without it), after the piece
+    /// states and before family L.
+    pub relations: u32,
+    /// Family R's cell dropout (squares.rs cell_dropout; training only, test 220): the share of positions that drop
+    /// cells, 0 for none.
+    pub cell_dropout: f32,
+    /// Family R's cells left out entirely (squares.rs cell_exclude; test 220's iterations): a slimmed set, as the
+    /// engine's RelationDrop. Applied before the dropout.
+    pub cell_exclude: [bool; squares::RELATION_CELLS],
+    /// Family A (squares.rs attack_states; the second feature word's bits 6 and 7, 0 without it), after family R and
+    /// before family L.
+    pub attack_states: u32,
+    /// Material counts as thermometers (material.rs's count_features, the view's side first) as first-layer
+    /// inputs, after every other family (feature set bit 29).
+    pub material_inputs: bool,
     pub factorised: bool,
     /// With the pawn predicates: one shared input per predicate and colour,
     /// active with each square's (training only: folded into the per-square
@@ -163,9 +205,30 @@ pub struct WithExtras<B> {
     /// learned 64 times over, each from a sliver of the data). After every
     /// other input.
     pub pawn_factorised: bool,
+    /// With family A: its factoriser (squares.rs attack_factor), each state's weights shared over the squares
+    /// (training only: folded into the per-square weights at save; test 204). The last block, after the
+    /// predicates' factoriser.
+    pub attack_factorised: bool,
 }
 
 pub const FACTORISER: usize = 768;
+
+impl<B: SparseInputType<RequiredDataType = ChessBoard>> WithExtras<B> {
+    /// Family A's factoriser block (the last), 0 without it.
+    pub fn attack_factor_size(&self) -> usize {
+        if self.attack_factorised { squares::attack_factor_size(self.attack_states) } else { 0 }
+    }
+
+    /// Where family A's block begins among the inputs after the king factoriser (the engine's numbering), 0 without it.
+    pub fn attack_offset(&self) -> usize {
+        let after = self.num_inputs() - self.attack_factor_size() - if self.pawns && self.pawn_factorised { PAWN_FACTORISER } else { 0 };
+        let shift = if self.factorised { FACTORISER } else { 0 };
+        after - shift
+            - squares::attack_size(self.attack_states)
+            - if self.threatened { squares::THREATENED_FEATURES } else { 0 }
+            - if self.material_inputs { material::COUNT_INPUTS } else { 0 }
+    }
+}
 pub const PAWN_FACTORISER: usize = PREDICATES * 2;
 
 impl<B: SparseInputType<RequiredDataType = ChessBoard>> SparseInputType for WithExtras<B> {
@@ -190,7 +253,13 @@ impl<B: SparseInputType<RequiredDataType = ChessBoard>> SparseInputType for With
             + if self.line_control { pairs::LINE_FEATURES } else { 0 }
             + if self.mobility { squares::MOBILITY_FEATURES } else { 0 }
             + if self.passers { squares::PASSER_PIECE_FEATURES } else { 0 }
+            + if self.piece_states { squares::PIECE_STATE_FEATURES } else { 0 }
+            + squares::relation_size(self.relations)
+            + squares::attack_size(self.attack_states)
+            + if self.threatened { squares::THREATENED_FEATURES } else { 0 }
+            + if self.material_inputs { material::COUNT_INPUTS } else { 0 }
             + if self.pawns && self.pawn_factorised { PAWN_FACTORISER } else { 0 }
+            + self.attack_factor_size()
     }
 
     fn max_active(&self) -> usize {
@@ -210,6 +279,11 @@ impl<B: SparseInputType<RequiredDataType = ChessBoard>> SparseInputType for With
             + if self.line_control { pairs::FAMILY_MAX } else { 0 }
             + if self.mobility { squares::MOBILITY_MAX } else { 0 }
             + if self.passers { squares::SQUARE_MAX } else { 0 }
+            + if self.piece_states { squares::PIECE_STATE_MAX } else { 0 }
+            + if self.relations != 0 { squares::RELATION_MAX } else { 0 }
+            + if self.attack_states != 0 { squares::ATTACK_STATE_MAX * if self.attack_factorised { 2 } else { 1 } } else { 0 }
+            + if self.threatened { squares::SQUARE_MAX } else { 0 }
+            + if self.material_inputs { material::COUNT_INPUTS } else { 0 }
             + if self.pawns && self.pawn_factorised { PREDICATES * 16 } else { 0 }
     }
 
@@ -225,7 +299,7 @@ impl<B: SparseInputType<RequiredDataType = ChessBoard>> SparseInputType for With
         let flip = |ksq: u8| if self.mirrored && ksq % 8 > 3 { 7 } else { 0 };
         let (stm_flip, ntm_flip) = (flip(pos.our_ksq()), flip(pos.opp_ksq()));
         if self.pawns {
-            let shared = self.num_inputs() - PAWN_FACTORISER;  // the predicate factoriser's block, when there is one
+            let shared = self.num_inputs() - self.attack_factor_size() - PAWN_FACTORISER;  // the predicate factoriser's block
             predicates(pos, |p, c, s| {
                 let stm = off + (p * 2 + c) * 64 + (s ^ stm_flip);
                 let ntm = off + (p * 2 + (1 - c)) * 64 + ((s ^ 56) ^ ntm_flip);
@@ -284,7 +358,7 @@ impl<B: SparseInputType<RequiredDataType = ChessBoard>> SparseInputType for With
             off += pairs::LINE_FEATURES;
         }
         let flips = [stm_flip, ntm_flip];
-        let families: [(bool, fn(&ChessBoard, [usize; 2]) -> Vec<(usize, usize)>, usize); 7] = [
+        let families: [(bool, fn(&ChessBoard, [usize; 2]) -> Vec<(usize, usize)>, usize); 8] = [
             (self.attacked, squares::attacked, squares::ATTACKED_FEATURES),
             (self.least_attacker, squares::least_attacker, squares::LEAST_ATTACKER_FEATURES),
             (self.king_zone, squares::king_zone, squares::KING_ZONE_FEATURES),
@@ -292,6 +366,7 @@ impl<B: SparseInputType<RequiredDataType = ChessBoard>> SparseInputType for With
             (self.control_counts, squares::control_counts, squares::CONTROL_COUNT_FEATURES),
             (self.mobility, squares::mobility, squares::MOBILITY_FEATURES),
             (self.passers, squares::passers, squares::PASSER_PIECE_FEATURES),
+            (self.piece_states, squares::piece_states, squares::PIECE_STATE_FEATURES),
         ];
         for (on, family, size) in families {
             if on {
@@ -301,13 +376,45 @@ impl<B: SparseInputType<RequiredDataType = ChessBoard>> SparseInputType for With
                 off += size;
             }
         }
+        if self.relations != 0 {  // family R, after the piece states and before family L
+            let mut rel = squares::relations(pos, flips, self.relations);
+            if self.cell_exclude.iter().any(|&x| x) {
+                squares::cell_exclude(&mut rel, self.relations, &self.cell_exclude);
+            }
+            if self.cell_dropout > 0.0 {
+                squares::cell_dropout(&mut rel, self.relations, self.cell_dropout);
+            }
+            for (stm, ntm) in rel {
+                f(off + stm, off + ntm);
+            }
+            off += squares::relation_size(self.relations);
+        }
+        if self.attack_states != 0 {  // family A, after family R and before family L
+            let shared = self.num_inputs() - self.attack_factor_size();
+            for (stm, ntm) in squares::attack_states(pos, flips, self.attack_states) {
+                f(off + stm, off + ntm);
+                if self.attack_factorised {
+                    f(shared + squares::attack_factor(self.attack_states, stm), shared + squares::attack_factor(self.attack_states, ntm));
+                }
+            }
+            off += squares::attack_size(self.attack_states);
+        }
+        if self.threatened {
+            for (stm, ntm) in squares::threatened(pos, flips) {
+                f(off + stm, off + ntm);
+            }
+            off += squares::THREATENED_FEATURES;
+        }
+        if self.material_inputs {
+            material::count_features(pos, |stm, ntm| f(off + stm, off + ntm));
+        }
     }
 
     fn shorthand(&self) -> String {
         let p = if self.pawns { "+pawns" } else { "" };
         let k = if self.knights { "+knightpairs" } else { "" };
         let k = format!("{k}{}{}", if self.sliders { "+sliderpairs" } else { "" }, if self.slider_pawns { "+sliderpawn" } else { "" });
-        let k = format!("{k}{}", if self.attacked || self.least_attacker || self.king_zone || self.connected || self.pawn_pieces || self.pawn_spans || self.control_counts || self.line_control || self.mobility || self.passers { "+more" } else { "" });
+        let k = format!("{k}{}", if self.attacked || self.least_attacker || self.king_zone || self.connected || self.pawn_pieces || self.pawn_spans || self.control_counts || self.line_control || self.mobility || self.passers || self.threatened || self.piece_states || self.relations != 0 || self.attack_states != 0 || self.material_inputs { "+more" } else { "" });
         let f = format!("{}{}", if self.factorised { "+factoriser" } else { "" }, if self.pawns && self.pawn_factorised { "+pawnfactoriser" } else { "" });
         format!("{}{p}{k}{f}", self.base.shorthand())
     }
@@ -316,7 +423,7 @@ impl<B: SparseInputType<RequiredDataType = ChessBoard>> SparseInputType for With
         let p = if self.pawns { ", with pawn predicates" } else { "" };
         let k = if self.knights { ", with knight pairs" } else { "" };
         let k = format!("{k}{}{}", if self.sliders { ", with slider pairs" } else { "" }, if self.slider_pawns { ", with slider x pawn" } else { "" });
-        let k = format!("{k}{}", if self.attacked || self.least_attacker || self.king_zone || self.connected || self.pawn_pieces || self.pawn_spans || self.control_counts || self.line_control || self.mobility || self.passers { ", with more extra families" } else { "" });
+        let k = format!("{k}{}", if self.attacked || self.least_attacker || self.king_zone || self.connected || self.pawn_pieces || self.pawn_spans || self.control_counts || self.line_control || self.mobility || self.passers || self.threatened || self.piece_states || self.relations != 0 || self.attack_states != 0 || self.material_inputs { ", with more extra families" } else { "" });
         let f = format!("{}{}", if self.factorised { ", factorised" } else { "" }, if self.pawns && self.pawn_factorised { ", predicates factorised" } else { "" });
         format!("{}{p}{k}{f}", self.base.description())
     }

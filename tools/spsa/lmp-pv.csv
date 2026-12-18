@@ -1,0 +1,3 @@
+name,value,min,max,c_end,r_end
+LmpPvPct,100,50,400,15,0.006
+LmpTtPvPct,100,50,400,15,0.006

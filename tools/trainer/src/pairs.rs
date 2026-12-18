@@ -218,61 +218,119 @@ pub fn slider_pawn(pos: &ChessBoard, stm_flip: usize, ntm_flip: usize) -> Vec<(u
 /// Line control (src/pair_features.h, group L): files, ranks and the 22
 /// diagonals of length 3 or more, presence encoded for each side.
 pub const LINE_FEATURES: usize = 336;
+// A view's line-control inputs at most: 8 files, 8 ranks, 22 diagonals.
+pub const LINE_MAX: usize = 38;
 
-fn mirror_files(b: u64) -> u64 {
-    u64::from_le_bytes(b.to_le_bytes().map(|x| x.reverse_bits()))
+// Line control's tables, built at compile time: each square's diagonals of length 3 or more (bits of the numbering),
+// and each diagonal as seen from a view whose board is flipped (Black's, here the side not to move's) and mirrored or
+// not: [flipped][mirrored][White's diagonal] -> the view's.
+const fn diagonal_of(a: i32, b: i32) -> (i32, i32) {
+    (if 2 <= a && a <= 12 { a - 2 } else { -1 }, if 2 <= b && b <= 12 { 11 + b - 2 } else { -1 })
 }
-
-fn diagonal_masks() -> &'static [u64; 22] {
-    static MASKS: std::sync::OnceLock<[u64; 22]> = std::sync::OnceLock::new();
-    MASKS.get_or_init(|| {
-        let mut m = [0u64; 22];
-        for s in 0..64usize {
-            let (f, r) = ((s % 8) as i32, (s / 8) as i32);
-            let (a, b) = (f - r + 7, f + r);
-            if (2..=12).contains(&a) {
-                m[(a - 2) as usize] |= 1u64 << s;
-            }
-            if (2..=12).contains(&b) {
-                m[(11 + b - 2) as usize] |= 1u64 << s;
-            }
+const SQUARE_DIAGONALS: [u32; 64] = {
+    let mut t = [0u32; 64];
+    let mut s = 0;
+    while s < 64 {
+        let (f, r) = ((s % 8) as i32, (s / 8) as i32);
+        let (a, b) = diagonal_of(f - r + 7, f + r);
+        if a >= 0 {
+            t[s] |= 1 << a;
         }
-        m
-    })
-}
+        if b >= 0 {
+            t[s] |= 1 << b;
+        }
+        s += 1;
+    }
+    t
+};
+const VIEW_DIAGONALS: [[[u8; 22]; 2]; 2] = {
+    // A diagonal maps onto a diagonal: a flip or a mirror swaps the two families, both together keep them, so each
+    // square's diagonals land on its mapped square's of the right family.
+    let mut t = [[[0u8; 22]; 2]; 2];
+    let mut flipped = 0;
+    while flipped < 2 {
+        let mut mirrored = 0;
+        while mirrored < 2 {
+            let swap = (flipped ^ mirrored) == 1;
+            let mut s = 0;
+            while s < 64 {
+                let v = s ^ (flipped * 56) ^ (mirrored * 7);
+                let mut from = SQUARE_DIAGONALS[s];
+                while from != 0 {
+                    let a = from.trailing_zeros();
+                    let mut to = SQUARE_DIAGONALS[v];
+                    while to != 0 {
+                        let d = to.trailing_zeros();
+                        if (d >= 11) == ((a >= 11) != swap) {
+                            t[flipped][mirrored][a as usize] = d as u8;
+                        }
+                        to &= to - 1;
+                    }
+                    from &= from - 1;
+                }
+                s += 1;
+            }
+            mirrored += 1;
+        }
+        flipped += 1;
+    }
+    t
+};
 
-/// One view's line-control inputs, from bitboards in that view's
-/// coordinates ([0] the view's side, [1] the other).
-fn line_inputs(pawns: [u64; 2], majors: [u64; 2], diags: [u64; 2]) -> Vec<usize> {
-    let mut out = Vec::new();
-    let both = pawns[0] | pawns[1];
+/// A view's line-control inputs, ascending, from each side's files with pawns and with majors, ranks with majors and
+/// diagonals with bishops or queens ([0] the view's side), the diagonals with a pawn, in White's (here the board's)
+/// numbering; `file_of` and `rank_of` map the view's line to the board's, `diagonals` the board's diagonal to the view's.
+fn view_lines(
+    pawns: [u8; 2],
+    majors: [u8; 2],
+    rank_majors: [u8; 2],
+    diags: [u32; 2],
+    diag_pawns: u32,
+    file_of: impl Fn(usize) -> usize,
+    rank_of: impl Fn(usize) -> usize,
+    diagonals: &[u8; 22],
+    out: &mut [usize; LINE_MAX],
+) -> usize {
+    let two = |own: u32, theirs: u32, i: usize| ((own >> i & 1) << 1 | (theirs >> i & 1)) as usize;
+    let mut n = 0;
     for x in 0..8 {
-        let file = 0x0101_0101_0101_0101u64 << x;
-        let ps = (if pawns[0] & file != 0 { 2 } else { 0 }) + (if pawns[1] & file != 0 { 1 } else { 0 });
-        let ms = (if majors[0] & file != 0 { 2 } else { 0 }) + (if majors[1] & file != 0 { 1 } else { 0 });
+        let f = file_of(x);
+        let ps = two(pawns[0].into(), pawns[1].into(), f);
+        let ms = two(majors[0].into(), majors[1].into(), f);
         if ms != 0 || ps == 0 {
-            out.push(x * 16 + ps * 4 + ms);
+            out[n] = x * 16 + ps * 4 + ms;
+            n += 1;
         }
     }
     for y in 0..8 {
-        let rank = 0xFFu64 << (8 * y);
-        let ms = (if majors[0] & rank != 0 { 2 } else { 0 }) + (if majors[1] & rank != 0 { 1 } else { 0 });
+        let ms = two(rank_majors[0].into(), rank_majors[1].into(), rank_of(y));
         if ms != 0 {
-            out.push(128 + y * 4 + ms);
+            out[n] = 128 + y * 4 + ms;
+            n += 1;
         }
     }
-    for (d, &line) in diagonal_masks().iter().enumerate() {
-        let ds = (if diags[0] & line != 0 { 2 } else { 0 }) + (if diags[1] & line != 0 { 1 } else { 0 });
+    // The view's diagonals in its own order: each board diagonal placed at its view number first.
+    let mut slot = [usize::MAX; 22];
+    for a in 0..22 {
+        let ds = two(diags[0], diags[1], a);
         if ds != 0 {
-            out.push(160 + d * 8 + ds * 2 + usize::from(both & line == 0));
+            let d = usize::from(diagonals[a]);
+            slot[d] = 160 + d * 8 + ds * 2 + usize::from(diag_pawns >> a & 1 == 0);
         }
     }
-    out
+    for v in slot {
+        if v != usize::MAX {
+            out[n] = v;
+            n += 1;
+        }
+    }
+    n
 }
 
-/// (stm, ntm) pairs of line-control inputs (the two views have the same
-/// number: a line counts in both or neither).
-pub fn line_control(pos: &ChessBoard, stm_flip: usize, ntm_flip: usize) -> Vec<(usize, usize)> {
+/// Line control's inputs, (stm, ntm) pairs, each view's ascending (the two views have the same number: a line counts
+/// in both or neither), from folded bitboards and the tables above, with no allocation (11-01: the loader was the
+/// bound, 0.54M positions a second with the GPU 40% busy).
+pub fn line_control_each(pos: &ChessBoard, stm_flip: usize, ntm_flip: usize, mut f: impl FnMut(usize, usize)) {
     let (mut pawns, mut majors, mut diags) = ([0u64; 2], [0u64; 2], [0u64; 2]);
     for (piece, square) in pos.into_iter() {
         let (pt, c, b) = (piece & 7, usize::from(piece & 8 != 0), 1u64 << square);
@@ -287,16 +345,64 @@ pub fn line_control(pos: &ChessBoard, stm_flip: usize, ntm_flip: usize) -> Vec<(
             _ => {}
         }
     }
-    let stm_view = |b: u64| if stm_flip != 0 { mirror_files(b) } else { b };
-    let ntm_view = |b: u64| {
-        let v = b.swap_bytes();
-        if ntm_flip != 0 { mirror_files(v) } else { v }
+    let files = |mut b: u64| {
+        b |= b >> 32;
+        b |= b >> 16;
+        b |= b >> 8;
+        b as u8
     };
-    let stm = line_inputs(pawns.map(stm_view), majors.map(stm_view), diags.map(stm_view));
-    let ntm = line_inputs(
-        [ntm_view(pawns[1]), ntm_view(pawns[0])],
-        [ntm_view(majors[1]), ntm_view(majors[0])],
-        [ntm_view(diags[1]), ntm_view(diags[0])],
+    let ranks = |mut b: u64| {
+        b = (b | b >> 4) & 0x0F0F_0F0F_0F0F_0F0F;
+        b = (b | b >> 2) & 0x0303_0303_0303_0303;
+        b = (b | b >> 1) & 0x0101_0101_0101_0101;
+        (b.wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8
+    };
+    let on_diagonals = |mut b: u64| {
+        let mut m = 0u32;
+        while b != 0 {
+            m |= SQUARE_DIAGONALS[b.trailing_zeros() as usize];
+            b &= b - 1;
+        }
+        m
+    };
+    let (fp, fm, rm, dg) = (pawns.map(files), majors.map(files), majors.map(ranks), diags.map(on_diagonals));
+    let dp = on_diagonals(pawns[0] | pawns[1]);
+    let (mut stm, mut ntm) = ([0usize; LINE_MAX], [0usize; LINE_MAX]);
+    let mirrored = |flip: usize| usize::from(flip != 0);
+    let n = view_lines(fp, fm, rm, dg, dp, |x| x ^ stm_flip, |y| y, &VIEW_DIAGONALS[0][mirrored(stm_flip)], &mut stm);
+    let swap = |x: [u8; 2]| [x[1], x[0]];
+    let m = view_lines(
+        swap(fp),
+        swap(fm),
+        swap(rm),
+        [dg[1], dg[0]],
+        dp,
+        |x| x ^ ntm_flip,
+        |y| 7 - y,
+        &VIEW_DIAGONALS[1][mirrored(ntm_flip)],
+        &mut ntm,
     );
-    stm.into_iter().zip(ntm).collect()
+    debug_assert_eq!(n, m);
+    for i in 0..n {
+        f(stm[i], ntm[i]);
+    }
+}
+
+/// (stm, ntm) pairs of line-control inputs, as line_control_each() gives them.
+pub fn line_control(pos: &ChessBoard, stm_flip: usize, ntm_flip: usize) -> Vec<(usize, usize)> {
+    let mut v = Vec::with_capacity(LINE_MAX);
+    line_control_each(pos, stm_flip, ntm_flip, |s, n| v.push((s, n)));
+    v
+}
+
+/// Prints a position's line-control inputs, both views, each sorted, as the engine's nnueinputs prints them for line
+/// control's slice (--line-slice).
+pub fn print_lines(fen: &str, mirrored: bool) {
+    let board = crate::kingstate::parse(&format!("{fen} | 0 | 0.5")).expect("bad FEN");
+    let [stm_flip, ntm_flip] = crate::sideblock::flips(&board, mirrored);
+    let (mut stm, mut ntm): (Vec<usize>, Vec<usize>) = line_control(&board, stm_flip, ntm_flip).into_iter().unzip();
+    stm.sort_unstable();
+    ntm.sort_unstable();
+    let join = |v: &[usize]| v.iter().map(|x| format!(" {x}")).collect::<String>();
+    println!("lines stm{}\nlines ntm{}", join(&stm), join(&ntm));
 }

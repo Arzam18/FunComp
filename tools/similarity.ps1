@@ -27,7 +27,10 @@ param(
     [int] $Hash = 16,
     [int] $Seed = 1,
     # Output prefix: <Out>-positions.txt, <Out>-<engine>.txt, <Out>.txt.
-    [string] $Out = 'matches\similarity'
+    [string] $Out = 'matches\similarity',
+    # More UCI options for some engines, keyed by the engine's file name
+    # without .exe: 'Name=Value;Name=Value', e.g. @{ 'chess' = 'NnueScale=156' }.
+    [hashtable] $Options = @{}
 )
 
 $ErrorActionPreference = 'Stop'
@@ -63,7 +66,7 @@ Write-Host "$($sample.Count) positions from $Positions, $MoveTime ms each"
 # One engine over every position: the best move for each, or '-' if the
 # engine gave none.
 $run = {
-    param($exe, $fens, $moveTime, $hash)
+    param($exe, $fens, $moveTime, $hash, $extra)
     $p = New-Object System.Diagnostics.Process
     $p.StartInfo.FileName = $exe
     $p.StartInfo.WorkingDirectory = Split-Path $exe
@@ -92,6 +95,10 @@ $run = {
     }
     $in.WriteLine('uci'); [void] (WaitFor 'uciok')
     $in.WriteLine("setoption name Hash value $hash")
+    foreach ($o in ($extra -split ';' | Where-Object { $_ })) {
+        $name, $value = $o -split '=', 2
+        $in.WriteLine("setoption name $name value $value")
+    }
     $in.WriteLine('isready'); [void] (WaitFor 'readyok')
     $moves = foreach ($fen in $fens) {
         $in.WriteLine("position fen $fen")
@@ -107,7 +114,7 @@ $run = {
 $names = $Engines | ForEach-Object { [IO.Path]::GetFileNameWithoutExtension($_) }
 $jobs = for ($i = 0; $i -lt $Engines.Count; ++$i) {
     Start-Job -Name $names[$i] -ScriptBlock $run `
-        -ArgumentList (Resolve-Path $Engines[$i]).Path, $sample, $MoveTime, $Hash
+        -ArgumentList (Resolve-Path $Engines[$i]).Path, $sample, $MoveTime, $Hash, "$($Options[$names[$i]])"
 }
 $minutes = [Math]::Ceiling($sample.Count * ($MoveTime + 5) / 60000.0)
 Write-Host "Running $($Engines.Count) engines in parallel, about $minutes min"

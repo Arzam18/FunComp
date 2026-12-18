@@ -76,11 +76,24 @@ option(FROZEN_PARAMS "Compile the search parameters as constants (off with TUNE)
 if (TUNE)
     set(FROZEN_PARAMS OFF)
 endif()
+# MAX_HIDDEN: the widest first layer the engine reads (src/nnue.h), 1536 by
+# default. A research build for wider nets passes -DMAX_HIDDEN=2048 (the
+# AVX2 output path's 32-bit lanes still fit there; nnue.h checks); release
+# and datagen builds keep the default, so their accumulators stay the size
+# they were (the same evaluation either way).
+set(MAX_HIDDEN 1536 CACHE STRING "The widest first layer the engine reads (a multiple of 256, at most 2048)")
 # Continuation logging (cont_log.h, the genconlog command) and tree sampling
 # (tree_sample.h, the treesample command): compiled in only with CONT_LOG,
 # since even switched off their hooks cost the search (the log's about 2%
 # nps).
 option(CONT_LOG "Compile in continuation logging and tree sampling (genconlog, treesample)" OFF)
+# Evaluation counts by piece count and the root's (eval_count.h): a research build only.
+option(EVAL_COUNT "Count network evaluations by pieces, written at exit to FUNCOMP_EVAL_COUNT" OFF)
+# RESEARCH: the research commands (gendata, rescore, cellrank, treesample and the rest; uci.cpp) and the
+# research options in the uci listing (TelemetryDir, RelationDrop, RelationFamilyDrop, RelationHybrid). On for every
+# working build; tools/release.sh turns it off, so a release lists only what a player sets and answers only the
+# UCI commands and perft, d, eval, bench, legalmoves. The search and the evaluation are the same either way.
+option(RESEARCH "Research commands and options (off in release builds)" ON)
 
 function(engine_warnings target)
     if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -140,6 +153,7 @@ set(ENGINE_SOURCES
     src/labels.cpp
     src/bingo.cpp
     src/cont_log.cpp
+    src/tree_sample.cpp  # in the library: the search's tree tags write through it (11-28)
     src/datagen.cpp
     src/featstats.cpp
     src/pair_features.cpp
@@ -150,11 +164,11 @@ set(ENGINE_SOURCES
     src/reservoir.cpp
 )
 # The release network compiled into the binary (3.0 on; src/embedded_net.cpp): a .nnue file, the default
-# nets/funcomp-3.1.nnue when the tree has it (the public release's); empty: none (EvalFile then loads a network,
+# nets/funcomp-3.2.nnue when the tree has it (the public release's); empty: none (EvalFile then loads a network,
 # the hand-written evaluation otherwise).
 set(EMBED_NET_DEFAULT "")
-if (EXISTS ${CMAKE_SOURCE_DIR}/nets/funcomp-3.1.nnue)
-    set(EMBED_NET_DEFAULT ${CMAKE_SOURCE_DIR}/nets/funcomp-3.1.nnue)
+if (EXISTS ${CMAKE_SOURCE_DIR}/nets/funcomp-3.2.nnue)
+    set(EMBED_NET_DEFAULT ${CMAKE_SOURCE_DIR}/nets/funcomp-3.2.nnue)
 endif()
 set(EMBED_NET "${EMBED_NET_DEFAULT}" CACHE FILEPATH "A network compiled into the binary (empty: none)")
 list(APPEND ENGINE_SOURCES src/embedded_net.cpp)
@@ -183,6 +197,12 @@ function(engine_library name)
     if (CONT_LOG)
         target_compile_definitions(${name} PUBLIC CONT_LOG)
     endif()
+    if (EVAL_COUNT)
+        target_compile_definitions(${name} PUBLIC EVAL_COUNT)
+    endif()
+    if (NOT MAX_HIDDEN STREQUAL "1536")
+        target_compile_definitions(${name} PUBLIC FUNCOMP_MAX_HIDDEN=${MAX_HIDDEN})
+    endif()
 endfunction()
 engine_library(engine)
 if (FROZEN_PARAMS)
@@ -197,13 +217,16 @@ endif()
 add_executable(chess
     src/main.cpp
     src/uci.cpp
+    src/cellrank.cpp
     src/bench.cpp
     src/telemetry.cpp
-    src/tree_sample.cpp
 )
 target_link_libraries(chess PRIVATE ${CHESS_ENGINE_LIB})
 if (TUNE)
     target_compile_definitions(chess PRIVATE TUNE)
+endif()
+if (RESEARCH)
+    target_compile_definitions(chess PRIVATE FUNCOMP_RESEARCH)
 endif()
 engine_warnings(chess)
 # Windows: version information and an application manifest in the executable
@@ -229,20 +252,22 @@ add_test(NAME perft COMMAND perft_tests)
 # 1119452 since the release merge (2026-10-19): the 5c values and tune-5c's
 # features (round3-engine), equal to round 3's datagen engine c4a22c3.
 # 1197522 since the 3.0 fine tune's values (2026-10-20).
-# 1016380 since 3.1's focused tune's values (2026-10-29).
-set(BENCH_NODES 1016380)
-# With the release network embedded (nets/funcomp-3.1.nnue), bench searches with it: its own count. Another
-# network embedded gives another count (set BENCH_NODES_EMBEDDED for it). 1031103 and 1094101: 3.1's network
-# (t160-l-o, layered) at 3.1's focused tune's values, the SIMD count equal to the same network from a file
-# (3.0's network at the 3.0 fine tune's values: 1187868 on both paths).
+# 968408 since the LMP pair at 242 and 164 (2026-11-24; 1016380 from 3.1's focused tune, 2026-10-29).
+# 1022409 since 3.2's play tune (release/3.2, 2026-12-14).
+set(BENCH_NODES 1022409)
+# With the release network embedded (nets/funcomp-3.2.nnue), bench searches with it: its own count. Another
+# network embedded gives another count (set BENCH_NODES_EMBEDDED for it). 1340431 and 1356457: 3.2's network
+# (t292-r-o, layered) at 3.2's play tune's values, the SIMD count equal to the same network from a file
+# (3.1's network at 3.1's focused tune's values: 1031103 and 1094101; 3.0's network at the 3.0 fine tune's
+# values: 1187868 on both paths).
 # A multi-layer network has a count for each of the two float paths (src/nnue.cpp, the layers after the
 # accumulators): AVX2 with FMA, or 64-bit ARM's NEON, which computes what AVX2 does (x86-64-v3, v4, Android), and
 # the plain C++ fallback (x86-64, x86-64-v2), which runs layer2 in float where the others run it in int8 and rounds
 # without fused multiply-adds: BENCH_NODES_EMBEDDED_PLAIN. A flat network: the same count on both (the author,
 # 2026-10-28: a count for each build, not the fallback made to round alike).
-set(BENCH_NODES_EMBEDDED 1031103 CACHE STRING
+set(BENCH_NODES_EMBEDDED 1340431 CACHE STRING
     "The bench count with the embedded network (x86-64-v3, v4, Android; the others: BENCH_NODES_EMBEDDED_PLAIN)")
-set(BENCH_NODES_EMBEDDED_PLAIN 1094101 CACHE STRING
+set(BENCH_NODES_EMBEDDED_PLAIN 1356457 CACHE STRING
     "The bench count with the embedded network, builds whose float layers are plain C++ (x86-64, x86-64-v2)")
 include(CheckCXXSourceCompiles)
 set(CMAKE_REQUIRED_FLAGS "")

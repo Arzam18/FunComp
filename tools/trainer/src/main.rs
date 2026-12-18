@@ -16,11 +16,25 @@
 //     [--hidden 128] [--scale 400] [--wdl 0.3] [--superbatches 40]
 //     [--batches 6104] [--batch-size 16384] [--lr 0.001] [--lr-step 18] [--lr-gamma 0.1]
 //     [--save-rate 10] [--threads 4] [--out checkpoints]
-//     [--buckets flat|seven|seven-unmirrored|ten] [--output-buckets 1|8]
+//     [--buckets flat|seven|seven-unmirrored|ten|eleven|seven-queens|seven-kings] [--output-buckets 1|8] (seven-queens:
+//     seven's blocks twice, the second while any queen is on the board: queens.rs; seven-kings: seven's blocks four
+//     times, by the enemy king's region in each view: kings.rs; both with --layers)
 //     [--pawns 1] [--knight-pairs 1] [--slider-pairs 1] [--slider-pawn 1]
 //     [--attacked 1] [--least-attacker 1] [--king-zone 1] (--threats is retired)
 //     [--connected-pairs 1] [--pawn-pieces 1] [--pawn-spans 1] [--control-counts 1]
 //     [--line-control 1] [--mobility 1] [--passers 1] (passed-pawn quality)
+//     [--threatened 1] (pieces threatened by a lesser piece: squares.rs, family L)
+//     [--piece-states 1] (piece states, step 1: outposts, bad bishops, rooks on open and half-open files; squares.rs)
+//     [--relations tscx] (family R, pieces' relations: t threats, s support, c target-centred, x its extras, p its pawn
+//     contacts (relr-pawns, with c), e two or more en prise (relr-enprise, with c); squares.rs)
+//     [--cell-dropout 0.5] (family R's cell dropout, training only: the share of positions that drop its cells at a
+//     random rate; squares.rs cell_dropout, test 220)
+//     [--cell-exclude 122,116,...] (family R's cells left out entirely, ',' or '+' between them: a slimmed set, as the
+//     engine's RelationDrop; squares.rs cell_exclude, test 220's iterations)
+//     [--print-cells tscx] (family R's inputs' cells, one a line, then exits: the engine's cellmap compared)
+//     [--attack-states io] (family A, attack states: i incoming states, o outgoing roles; squares.rs; layered nets
+//     train it with its factoriser, folded at save)
+//     [--material-inputs 1] (material counts as thermometers in the first layer: material.rs, bit 29)
 //     [--output-endgame 1] (three output buckets by endgame type after the others)
 //     [--buckets kingstate] (the block by king state) [--buckets kinglocation]
 //     (by the bare king state: location and castling rights) [--output-kingstate 1]
@@ -29,7 +43,10 @@
 //     [--queue 64] [--print-features "<FEN>"]
 //     [--convert <text>,<data>] (bullet-utils' text conversion, castling rights kept)
 //     [--coverage N] (with --data and the architecture's flags: how often each
-//     input is active over N positions, 0 all; coverage.rs) [--starved 10000]
+//     input is active over N positions, 0 all; coverage.rs) [--starved 10000] [--coverage-dump <file>: each input's
+//     count, one a line]
+//     [--position-weights <file>: each position's loss weighted by its cell, 8 output buckets x 3 x 3 king
+//     placements (weights.rs; test 189)]
 //     [--layers L1,L2] (the pairwise multi-layer network)
 //     [--eval-fens <file>] (after training, the net's centipawns for each FEN)
 //     [--decay 0.01] (AdamW weight decay, times the learning rate)
@@ -47,6 +64,38 @@
 //     optionally <path>@<weight>, read in random chunks through a shuffled buffer; no joined or shuffled copy)
 //     [--shuffle-mb 2048] [--chunk 65536] [--seed 1] (its buffer, chunk size in positions and seed)
 //     [--stream-check N] (N positions through the stream against a plain read, 0 one pass; no training)
+//     [--material L1,L2] (the material network added to the output: material.rs; flat or seven king buckets,
+//     8 output buckets) [--material-only 1] (it alone, no main network) [--material-from <checkpoint dir>] (its
+//     weights from a --material-only run's checkpoint, held fixed while the main network trains)
+//     [--threat-block S] (family L, pieces threatened by a lesser piece, in a side block of S values a view added to
+//     the output: sideblock.rs; flat or seven king buckets, 8 output buckets)
+//     [--line-slice S] (with --layers: line control into the S first-half neurons after family L's slice, its own
+//     S x 336 weights before their activation; S a multiple of 32; not with --line-control; src/nnue.h, bit 25)
+//     [--threat-slice S] (with --layers: family L into the first S neurons of each view's first layer instead,
+//     the pairwise product's left factors: its own S x 896 weights added before their activation; S a multiple of 32,
+//     at most hidden / 2; not with --threat-block; src/nnue.h, bit 24)
+//     [--empty-slice S] (with --layers: family E, control of empty squares (squares.rs empty_control), into the S
+//     first-half neurons after family L's slice and before line control's, its own S x 192 weights before their
+//     activation; S a multiple of 32; src/nnue.h, bit 28)
+//     (--material and --threat-block in any combination: sides.rs)
+//     [--quadratic 1] (with --layers: layer2 reads each layer1 output clipped and squared, and the products of the
+//     pairs (j, j + L1/2): 2.5 x L1 inputs, every quadratic of each pair; ROADMAP, Expressive small layers, idea 1b)
+//     [--linear 1] (with --layers: layer2 reads each layer1 output clipped and squared, without the pairs' products:
+//     2 x L1 inputs, a quadratic of its own for each neuron; not with --quadratic, whose inputs include these)
+//     [--leak L] (with --layers: layer1's SCReLU keeps its forward and gains a gradient of L outside (0, 1), so a
+//     neuron off on every position can come back; test 255: family R and A nets ended 10-17% dead; not with
+//     --quadratic or --linear)
+//     [--l1-bias B] (with --layers: layer1's biases start at B, not 0; the weights drawn as before) [--warmup N] (the
+//     lr ramps linearly from 0 over the run's first N batches, then the schedule as given; test 255: about 40% of
+//     layer1 is off within the first 500 batches at the full lr, plain nets and family R alike)
+//     [--ramps 1] (flat nets with output buckets: each hidden value through three ramps, clamp(3x - k, 0, 1) for k
+//     0-2, each with its own output weight, in place of the squared clipped ReLU: every neuron a piecewise-linear
+//     curve of its own, bending at 1/3 and 2/3; ROADMAP, Expressive small layers, idea 3)
+//     [--lr-schedule step|linear|cosine] (step: --lr x --lr-gamma every --lr-step, as always; linear or cosine:
+//     from --lr at superbatch 1 down to --lr-final at --schedule-end, then held) [--lr-final 0]
+//     [--wdl-end W] (the result's weight moved linearly from --wdl at superbatch 1 to W at --schedule-end, then
+//     held; without it --wdl throughout) [--schedule-end N] (default --superbatches; give the whole run's last
+//     superbatch to a run's first stage, so a resumed second stage continues the same curve)
 //
 // With the defaults (flat, one output bucket) the network is bullet's bare
 // format, as the first networks were. Otherwise king buckets train with a
@@ -59,10 +108,16 @@
 // biases x QA, output weights x QB, output bias x QA * QB.
 
 mod coverage;
+mod weights;
 mod endgame;
+mod kings;
 mod kingstate;
+mod material;
 mod pairs;
 mod pawns;
+mod queens;
+mod sideblock;
+mod sides;
 mod squares;
 mod stream;
 mod warm;
@@ -87,6 +142,8 @@ use bullet_lib::{
 
 const QA: i16 = 255;
 const QB: i16 = 64;
+// The ramps' output weights, finer (src/nnue.h activation 2): their sum is divided by QB_RAMPS / QB before the bias.
+const QB_RAMPS: i16 = 256;
 
 struct Args {
     data: Vec<String>,
@@ -100,6 +157,10 @@ struct Args {
     lr: f32,
     lr_step: usize,
     lr_gamma: f32,
+    lr_schedule: String,
+    lr_final: f32,
+    wdl_end: Option<f32>,
+    schedule_end: Option<usize>,
     save_rate: usize,
     threads: usize,
     out: String,
@@ -121,6 +182,20 @@ struct Args {
     output_kingstate: bool,
     output_endgame: bool,
     passers: bool,
+    // --threatened: pieces threatened by a lesser piece (squares.rs, family L).
+    threatened: bool,
+    // --piece-states: each knight, bishop and rook's positional state (squares.rs piece_states).
+    piece_states: bool,
+    // --relations: family R's bits (squares.rs relation_bits; 0 without it).
+    relations: u32,
+    // --cell-dropout: the share of positions that drop family R's cells (squares.rs cell_dropout; 0 none).
+    cell_dropout: f32,
+    // --cell-exclude: family R's cells left out entirely (squares.rs cell_exclude; none by default).
+    cell_exclude: [bool; squares::RELATION_CELLS],
+    // --attack-states: family A's bits (squares.rs attack_bits; 0 without it).
+    attack_states: u32,
+    // --material-inputs: material counts as first-layer thermometer inputs (material.rs count_features, bit 29).
+    material_inputs: bool,
     // --pawn-factoriser: the predicates' shared weights (pawns.rs); layered nets only.
     pawn_factoriser: bool,
     extras_path: bool,
@@ -128,6 +203,8 @@ struct Args {
     convert: Option<(String, String)>,
     coverage: Option<u64>,
     starved: u64,
+    coverage_dump: Option<String>,
+    position_weights: Option<String>,
     queue: usize,
     decay: f32,
     decay_bias: bool,
@@ -149,6 +226,31 @@ struct Args {
     chunk: usize,
     seed: u64,
     stream_check: Option<u64>,
+    // The material network (material.rs): its widths, whether it trains alone, and the checkpoint it is held at.
+    material: Option<(usize, usize)>,
+    material_only: bool,
+    material_from: Option<String>,
+    // Family L's side block (sideblock.rs): its width, 0 without one.
+    threat_block: usize,
+    // Family L in a slice of the first layer (--threat-slice): its width, 0 without one.
+    threat_slice: usize,
+    // Line control in a slice of the first layer after family L's (--line-slice): its width, 0 without one.
+    line_slice: usize,
+    // Family E's slice of the first layer (--empty-slice): its width, 0 without one.
+    empty_slice: usize,
+    // --pawn-slice S: the pawn predicates in a slice of S of the first half (bit 30; with --layers, not with --pawns).
+    pawn_slice: usize,
+    // The quadratic pairs into layer2 (--quadratic).
+    quadratic: bool,
+    // The linear term into layer2: the quadratic pairs without the products (--linear).
+    linear: bool,
+    // Three ramps a hidden value in place of SCReLU, flat nets (--ramps).
+    ramps: bool,
+    // Layer1's gradient leak outside (0, 1) (--leak; 0: SCReLU's own gradient).
+    leak: f32,
+    // Layer1's starting bias (--l1-bias; 0: bullet's zeroed bias) and the lr's warmup in batches (--warmup; 0: none).
+    l1_bias: f32,
+    warmup: usize,
 }
 
 impl Args {
@@ -168,6 +270,11 @@ impl Args {
             || self.line_control
             || self.mobility
             || self.passers
+            || self.threatened
+            || self.piece_states
+            || self.relations != 0
+            || self.attack_states != 0
+            || self.material_inputs
     }
 }
 
@@ -190,8 +297,16 @@ fn extras<B>(args: &Args, base: B, mirrored: bool, factorised: bool) -> pawns::W
         line_control: args.line_control,
         mobility: args.mobility,
         passers: args.passers,
+        threatened: args.threatened,
+        piece_states: args.piece_states,
+        relations: args.relations,
+        cell_dropout: args.cell_dropout,
+        cell_exclude: args.cell_exclude,
+        attack_states: args.attack_states,
+        material_inputs: args.material_inputs,
         factorised,
         pawn_factorised: factorised && args.pawn_factoriser,  // a training layout only, like the king factoriser
+        attack_factorised: factorised && args.attack_states != 0,  // family A's, likewise (test 204)
     }
 }
 
@@ -208,6 +323,10 @@ fn parse_args() -> Args {
         lr: 0.001,
         lr_step: 18,
         lr_gamma: 0.1,
+        lr_schedule: "step".to_string(),
+        lr_final: 0.0,
+        wdl_end: None,
+        schedule_end: None,
         save_rate: 10,
         threads: 4,
         out: "checkpoints".to_string(),
@@ -229,12 +348,21 @@ fn parse_args() -> Args {
         output_kingstate: false,
         output_endgame: false,
         passers: false,
+        threatened: false,
+        piece_states: false,
+        relations: 0,
+        cell_dropout: 0.0,
+        cell_exclude: [false; squares::RELATION_CELLS],
+        attack_states: 0,
+        material_inputs: false,
         pawn_factoriser: false,
         extras_path: false,
         print_features: Vec::new(),
         convert: None,
         coverage: None,
         starved: 10_000,
+        coverage_dump: None,
+        position_weights: None,
         queue: 64,
         decay: 0.01,
         decay_bias: true,
@@ -252,6 +380,20 @@ fn parse_args() -> Args {
         chunk: 65_536,
         seed: 1,
         stream_check: None,
+        material: None,
+        material_only: false,
+        material_from: None,
+        threat_block: 0,
+        threat_slice: 0,
+        line_slice: 0,
+        empty_slice: 0,
+        pawn_slice: 0,
+        quadratic: false,
+        linear: false,
+        ramps: false,
+        leak: 0.0,
+        l1_bias: 0.0,
+        warmup: 0,
     };
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -270,6 +412,10 @@ fn parse_args() -> Args {
             "--lr" => a.lr = num(&v) as f32,
             "--lr-step" => a.lr_step = num(&v) as usize,
             "--lr-gamma" => a.lr_gamma = num(&v) as f32,
+            "--lr-schedule" => a.lr_schedule = v,
+            "--lr-final" => a.lr_final = num(&v) as f32,
+            "--wdl-end" => a.wdl_end = Some(num(&v) as f32),
+            "--schedule-end" => a.schedule_end = Some(num(&v) as usize),
             "--save-rate" => a.save_rate = num(&v) as usize,
             "--threads" => a.threads = num(&v) as usize,
             "--out" => a.out = v,
@@ -292,15 +438,49 @@ fn parse_args() -> Args {
             "--output-kingstate" => a.output_kingstate = v != "0",
             "--output-endgame" => a.output_endgame = v != "0",
             "--passers" => a.passers = v != "0",
+            "--threatened" => a.threatened = v != "0",
+            "--piece-states" => a.piece_states = v != "0",
+            "--relations" => a.relations = squares::relation_bits(&v).expect("--relations: letters t, s, c, x, p, e, a, g, m, k (t or s with c, c with t or s, p, e, a, g, m and k with c)"),
+            "--cell-dropout" => a.cell_dropout = v.parse().expect("--cell-dropout: a share of positions, 0 to 1"),
+            "--cell-exclude" => {
+                for c in v.split([',', '+']).filter(|c| !c.is_empty()) {
+                    let k: usize = c.parse().expect("--cell-exclude: cell numbers");
+                    assert!(k < squares::RELATION_CELLS, "--cell-exclude: cell {k} past the last");
+                    a.cell_exclude[k] = true;
+                }
+            }
+            "--print-cells" => {
+                let bits = squares::relation_bits(&v).expect("--print-cells: --relations' letters");
+                let mut out = String::new();
+                for i in 0..squares::relation_size(bits) {
+                    out += &format!("{}\n", squares::relation_cell(i, bits).map_or(-1, |c| c as i64));
+                }
+                print!("{out}");
+                std::process::exit(0);
+            }
+            "--attack-states" => a.attack_states = squares::attack_bits(&v).expect("--attack-states: letters i, o"),
+            "--material-inputs" => a.material_inputs = v != "0",
             "--pawn-factoriser" => a.pawn_factoriser = v != "0",
             "--extras-path" => a.extras_path = v != "0",
-            "--print-features" => a.print_features.push(v),
+            // "@<file>": the FENs one a line (many positions past Windows' command-line limit).
+            "--print-features" => match v.strip_prefix('@') {
+                Some(path) => a.print_features.extend(
+                    std::fs::read_to_string(path)
+                        .expect("--print-features @<file>: unreadable")
+                        .lines()
+                        .map(|l| l.trim().to_string())
+                        .filter(|l| !l.is_empty()),
+                ),
+                None => a.print_features.push(v),
+            },
             "--convert" => {
                 let (input, output) = v.split_once(',').expect("--convert <text>,<data>");
                 a.convert = Some((input.to_string(), output.to_string()));
             }
             "--coverage" => a.coverage = Some(num(&v) as u64),
             "--starved" => a.starved = num(&v) as u64,
+            "--coverage-dump" => a.coverage_dump = Some(v.clone()),
+            "--position-weights" => a.position_weights = Some(v.clone()),
             "--queue" => a.queue = num(&v) as usize,
             "--decay" => a.decay = num(&v) as f32,
             "--decay-bias" => a.decay_bias = v != "0",
@@ -321,11 +501,36 @@ fn parse_args() -> Args {
                 let (x, y) = v.split_once(',').expect("--layers L1,L2");
                 a.layers = Some((num(x) as usize, num(y) as usize));
             }
+            "--material" => {
+                let (x, y) = v.split_once(',').expect("--material L1,L2");
+                a.material = Some((num(x) as usize, num(y) as usize));
+            }
+            "--material-only" => a.material_only = v != "0",
+            "--material-from" => a.material_from = Some(v),
+            "--threat-block" => a.threat_block = num(&v) as usize,
+            "--threat-slice" => a.threat_slice = num(&v) as usize,
+            "--line-slice" => a.line_slice = num(&v) as usize,
+            "--empty-slice" => a.empty_slice = num(&v) as usize,
+            "--pawn-slice" => a.pawn_slice = num(&v) as usize,
+            "--quadratic" => a.quadratic = v != "0",
+            "--linear" => a.linear = v != "0",
+            "--ramps" => a.ramps = v != "0",
+            "--leak" => a.leak = num(&v) as f32,
+            "--l1-bias" => a.l1_bias = num(&v) as f32,
+            "--warmup" => a.warmup = num(&v) as usize,
             other => panic!("unknown argument {other}"),
         }
         i += 2;
     }
     assert!(!a.data.is_empty() || !a.print_features.is_empty() || a.convert.is_some(), "--data <file> is required");
+    assert!(
+        a.cell_dropout == 0.0 || ((0.0..=1.0).contains(&a.cell_dropout) && a.relations & squares::REL_CENTRED_BIT != 0),
+        "--cell-dropout: a share 0 to 1, with the target-centred --relations"
+    );
+    assert!(
+        !a.cell_exclude.iter().any(|&x| x) || a.relations & squares::REL_CENTRED_BIT != 0,
+        "--cell-exclude: with the target-centred --relations"
+    );
     a
 }
 
@@ -336,6 +541,18 @@ const SEVEN: [usize; 32] = [
     0, 0, 1, 2,
     3, 3, 4, 5,
     6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+];
+// ELEVEN (11-07, capacity for 10.5B positions, ROADMAP Now): SEVEN's back two ranks as they are (where a king
+// castles and shelters), its seventh bucket split by where an active king stands: rank 3 by wing (a-b, c-d), ranks
+// 4-5 likewise (the endgame king's walk), ranks 6-8 one (rare).
+#[rustfmt::skip]
+const ELEVEN: [usize; 32] = [
+    0, 0, 1, 2,
+    3, 3, 4, 5,
+    6, 6, 7, 7,
+    8, 8, 9, 9,
+    8, 8, 9, 9,
+    10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10,
 ];
 // TEN is bullet's example layout (examples/progression/3_input_buckets.rs),
 // never trained here.
@@ -356,6 +573,16 @@ const SEVEN_UNMIRRORED: [usize; 64] = [
     6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
     6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
 ];
+
+// Seven king buckets twice over, by queen presence (queens.rs): 14 blocks.
+fn seven_queens() -> queens::QueenBuckets<ChessBucketsMirrored> {
+    queens::QueenBuckets { base: ChessBucketsMirrored::new(SEVEN) }
+}
+
+// Seven king buckets four times over, by the enemy king's region (kings.rs): 28 blocks.
+fn seven_kings() -> kings::KingPairBuckets<ChessBucketsMirrored> {
+    kings::KingPairBuckets { base: ChessBucketsMirrored::new(SEVEN) }
+}
 
 // The schedule, settings and data, the same for every architecture; then
 // train. A macro: the trainer's type differs with the inputs and buckets.
@@ -400,8 +627,8 @@ macro_rules! run {
                 start_superbatch: args.start_superbatch,
                 end_superbatch: args.superbatches,
             },
-            wdl_scheduler: wdl::ConstantWDL { value: args.wdl },
-            lr_scheduler: lr::StepLR { start: args.lr, gamma: args.lr_gamma, step: args.lr_step },
+            wdl_scheduler: Wdl::of(args),
+            lr_scheduler: Warm { inner: Lr::of(args), warmup: args.warmup, batches: args.batches },
             save_rate: args.save_rate,
         };
         let settings = LocalSettings {
@@ -434,6 +661,119 @@ macro_rules! run {
             }
         }
     }};
+}
+
+// The learning rate (--lr-schedule): bullet's StepLR exactly by default, else a decay from --lr to --lr-final
+// ending at --schedule-end (bullet's LinearDecayLR or CosineDecayLR), whichever stage of a run this is.
+#[derive(Clone, Debug)]
+enum Lr {
+    Step(lr::StepLR),
+    Linear(lr::LinearDecayLR),
+    Cosine(lr::CosineDecayLR),
+}
+
+impl Lr {
+    fn of(args: &Args) -> Lr {
+        let end = args.schedule_end.unwrap_or(args.superbatches);
+        assert!(end >= args.superbatches, "--schedule-end: at least --superbatches");
+        let (initial_lr, final_lr, final_superbatch) = (args.lr, args.lr_final, end);
+        match args.lr_schedule.as_str() {
+            "step" => Lr::Step(lr::StepLR { start: args.lr, gamma: args.lr_gamma, step: args.lr_step }),
+            "linear" => Lr::Linear(lr::LinearDecayLR { initial_lr, final_lr, final_superbatch }),
+            "cosine" => Lr::Cosine(lr::CosineDecayLR { initial_lr, final_lr, final_superbatch }),
+            s => panic!("--lr-schedule {s}: step, linear or cosine"),
+        }
+    }
+}
+
+impl lr::LrScheduler for Lr {
+    fn lr(&self, batch: usize, superbatch: usize) -> f32 {
+        match self {
+            Lr::Step(s) => s.lr(batch, superbatch),
+            Lr::Linear(s) => s.lr(batch, superbatch),
+            Lr::Cosine(s) => s.lr(batch, superbatch),
+        }
+    }
+
+    fn colourful(&self) -> String {
+        match self {
+            Lr::Step(s) => s.colourful(),
+            Lr::Linear(s) => s.colourful(),
+            Lr::Cosine(s) => s.colourful(),
+        }
+    }
+}
+
+// --warmup: the lr times min(1, step / N) over the run's first N batches (step counted from the run's superbatch 1,
+// so a resume past the warmup is unchanged); 0, the schedule itself.
+#[derive(Clone, Debug)]
+struct Warm {
+    inner: Lr,
+    warmup: usize,
+    batches: usize,
+}
+
+impl lr::LrScheduler for Warm {
+    fn lr(&self, batch: usize, superbatch: usize) -> f32 {
+        let lr = self.inner.lr(batch, superbatch);
+        if self.warmup == 0 {
+            return lr;
+        }
+        let step = (superbatch.saturating_sub(1) * self.batches + batch + 1) as f32;
+        lr * (step / self.warmup as f32).min(1.0)
+    }
+
+    fn colourful(&self) -> String {
+        if self.warmup == 0 {
+            self.inner.colourful()
+        } else {
+            format!("{}, warmed up over {} batches", self.inner.colourful(), self.warmup)
+        }
+    }
+}
+
+// Layer1's affine as bullet's new_affine makes it (He-normal weights, then the bias, in that order, so the initial
+// net is the same), its bias starting at --l1-bias (0: zeroed, bullet's own).
+fn l1_affine<'a>(builder: &'a bullet_lib::nn::ModelBuilder, input: usize, output: usize, bias: f32) -> bullet_lib::nn::Affine<'a> {
+    let init = InitSettings::Normal { mean: 0.0, stdev: (2.0 / input as f32).sqrt() };
+    let weights = builder.new_weights("l1w", Shape::new(output, input), init);
+    let start = if bias == 0.0 { InitSettings::Zeroed } else { InitSettings::Normal { mean: bias, stdev: 0.0 } };
+    let bias = builder.new_weights("l1b", Shape::new(output, 1), start);
+    bullet_lib::nn::Affine { weights, bias }
+}
+
+// The result's weight (--wdl, --wdl-end): constant without --wdl-end (bullet's ConstantWDL exactly), else linear
+// from --wdl at superbatch 1 to --wdl-end at --schedule-end, then held.
+#[derive(Clone, Debug)]
+struct Wdl {
+    start: f32,
+    end: f32,
+    last: usize,
+}
+
+impl Wdl {
+    fn of(args: &Args) -> Wdl {
+        let last = args.schedule_end.unwrap_or(args.superbatches);
+        Wdl { start: args.wdl, end: args.wdl_end.unwrap_or(args.wdl), last }
+    }
+}
+
+impl wdl::WdlScheduler for Wdl {
+    fn blend(&self, _batch: usize, superbatch: usize, _max: usize) -> f32 {
+        if self.end == self.start {
+            return self.start;
+        }
+        let t = (superbatch.saturating_sub(1) as f32 / (self.last - 1).max(1) as f32).min(1.0);
+        self.start + t * (self.end - self.start)
+    }
+
+    fn colourful(&self) -> String {
+        if self.end == self.start {
+            format!("constant {}", self.start)
+        } else {
+            format!("linear from {} to {} at superbatch {}, then held", self.start, self.end, self.last)
+        }
+    }
 }
 
 // The warm start's view of the architecture flags.
@@ -510,18 +850,32 @@ macro_rules! train_bucketed {
         let hidden = args.hidden;
         let kb: usize = $kb;
         let nob: usize = $nob;
+        let inputs = $inputs;
+        let (material, frozen_material) = material_plan(args, inputs.side_sets());
+        let threat_block = args.threat_block;
+        assert!(args.threat_slice == 0, "--threat-slice: with --layers only (the pairwise product's left factors)");
+        assert!(args.line_slice == 0, "--line-slice: with --layers only (the pairwise product's left factors)");
+        assert!(args.empty_slice == 0, "--empty-slice: with --layers only (the pairwise product's left factors)");
+        assert!(args.pawn_slice == 0, "--pawn-slice: with --layers only (the pairwise product's left factors)");
+        assert!(!args.quadratic, "--quadratic: with --layers only");
+        assert!(args.leak == 0.0, "--leak: with --layers only (layer1's activation)");
+        assert!(args.l1_bias == 0.0, "--l1-bias: with --layers only");
+        assert!(!args.linear, "--linear: with --layers only");
+        // With the ramps each view's hidden values reach the output as RAMPS values each.
+        let ramps = if args.ramps { RAMPS } else { 1 };
         let frozen = frozen_base(args, &[
             ("l0f", hidden, 768 * hidden),
             ("l0w", hidden, 768 * kb * hidden),
             ("l0b", hidden, hidden),
-            ("l1w", nob, 2 * hidden * nob),
+            ("l1w", nob, 2 * hidden * ramps * nob),
             ("l1b", nob, nob),
         ]);
         let (f0, f1, f2, f3) = (frozen.clone(), frozen.clone(), frozen.clone(), frozen.clone());
         let mut trainer = ValueTrainerBuilder::default()
+            .maybe_datapoint_weight_function(weights::getter())
             .dual_perspective()
             .optimiser(AdamW)
-            .inputs($inputs)
+            .inputs(inputs)
             .output_buckets($outputs)
             .save_format(&[
                 // The factoriser folded into every bucket's weights.
@@ -534,9 +888,9 @@ macro_rules! train_bucketed {
                     .quantise::<i16>(QA),
                 SavedFormat::id("l0b").transform(move |_, w| effective(&f1, "l0b", &w)).round().quantise::<i16>(QA),
                 // One output bucket's 2 x hidden weights after another.
-                SavedFormat::id("l1w").transform(move |_, w| effective(&f2, "l1w", &w)).round().quantise::<i16>(QB).transpose(),
+                SavedFormat::id("l1w").transform(move |_, w| effective(&f2, "l1w", &w)).round().quantise::<i16>(if ramps > 1 { QB_RAMPS } else { QB }).transpose(),
                 SavedFormat::id("l1b").transform(move |_, w| effective(&f3, "l1b", &w)).round().quantise::<i16>(QA * QB),
-            ])
+            ].into_iter().chain(material_formats(material, threat_block, 0, 0, 0, 0)).collect::<Vec<_>>())
             .loss_fn(|output, target| output.sigmoid().squared_error(target))
             .build(|builder, stm_inputs, ntm_inputs, output_buckets| {
                 let l0f = builder.new_weights("l0f", Shape::new(hidden, 768), InitSettings::Zeroed);
@@ -545,18 +899,20 @@ macro_rules! train_bucketed {
                 l0.weights = freeze_node(builder, &frozen, "l0w", l0.weights, Shape::new(hidden, 768 * kb));
                 l0.bias = freeze_node(builder, &frozen, "l0b", l0.bias, Shape::new(hidden, 1));
                 l0.weights = l0.weights + l0f.repeat(kb);
-                let mut l1 = builder.new_affine("l1", 2 * hidden, nob);
-                l1.weights = freeze_node(builder, &frozen, "l1w", l1.weights, Shape::new(nob, 2 * hidden));
+                let mut l1 = builder.new_affine("l1", 2 * hidden * ramps, nob);
+                l1.weights = freeze_node(builder, &frozen, "l1w", l1.weights, Shape::new(nob, 2 * hidden * ramps));
                 l1.bias = freeze_node(builder, &frozen, "l1b", l1.bias, Shape::new(nob, 1));
-                let stm = l0.forward(stm_inputs).screlu();
-                let ntm = l0.forward(ntm_inputs).screlu();
-                l1.forward(stm.concat(ntm)).select(output_buckets)
+                let (stm, ntm) = (l0.forward(stm_inputs), l0.forward(ntm_inputs));
+                let (stm, ntm) = if ramps > 1 { (ramp_set(stm), ramp_set(ntm)) } else { (stm.screlu(), ntm.screlu()) };
+                let out = l1.forward(stm.concat(ntm)).select(output_buckets);
+                with_side(builder, out, output_buckets, nob, material, frozen_material, threat_block)
             });
         // The factoriser and the bucket weights add up: clip each tighter,
         // so the sum stays within the usual range.
         set_adamw!(trainer, args, "l0w": true, false; "l0f": true, false; "l0b": false, false;
             "l1w": false, true; "l1b": false, true);
         frozen_params!(trainer, frozen);
+        material_setup!(trainer, args);
         run!(trainer, args, args.queue, frozen.clone());
     }};
 }
@@ -586,6 +942,147 @@ macro_rules! set_adamw {
     }};
 }
 
+// The material network's part in a main network (material.rs): its widths, if the input type carries side inputs
+// (a set for each of --material and --threat-block given: sides.rs), and whether it is held fixed
+// (--material-from).
+fn material_plan(args: &Args, side_sets: usize) -> (Option<(usize, usize)>, bool) {
+    let threats = args.threat_block > 0 || args.threat_slice > 0;
+    let sides = usize::from(args.material.is_some()) + usize::from(threats) + usize::from(args.line_slice > 0)
+        + usize::from(args.empty_slice > 0) + usize::from(args.pawn_slice > 0);
+    assert_eq!(sides, side_sets, "--material / --threat-block / --threat-slice: the input type and the flags disagree");
+    assert!(args.threat_block == 0 || args.threat_slice == 0, "--threat-slice: not with --threat-block (one set of family L)");
+    assert!(args.line_slice == 0 || !args.line_control, "--line-slice: not with --line-control (line control once)");
+    assert!(args.pawn_slice == 0 || !args.pawns, "--pawn-slice: not with --pawns (the predicates once)");
+    assert!(
+        args.material.is_none() || (args.init.is_none() && !args.freeze_base),
+        "--material: not with --init or --freeze-base"
+    );
+    assert!(args.material_from.is_none() || args.material.is_some(), "--material-from needs --material L1,L2");
+    (args.material, args.material_from.is_some())
+}
+
+// The ramps a hidden value goes through with --ramps (src/nnue.h: activation 2): clamp(3x - k, 0, 1) for k 0-2,
+// each of a view's values' k-th ramp together, so the output's weights by bucket are the side to move's ramps 0, 1,
+// 2 (hidden each), then the other side's.
+const RAMPS: usize = 3;
+fn ramp_set(x: bullet_lib::nn::ModelNode<'_>) -> bullet_lib::nn::ModelNode<'_> {
+    let x3 = x * 3.0;
+    x3.crelu().concat((x3 - 1.0).crelu()).concat((x3 - 2.0).crelu())
+}
+
+// The network's output with the material network's and family L's side block's shares added, those given.
+fn with_side<'a>(
+    builder: &'a bullet_lib::nn::ModelBuilder,
+    out: bullet_lib::nn::ModelNode<'a>,
+    output_buckets: bullet_lib::nn::ModelNode<'a>,
+    nob: usize,
+    material: Option<(usize, usize)>,
+    frozen: bool,
+    threat_block: usize,
+) -> bullet_lib::nn::ModelNode<'a> {
+    let out = match material {
+        Some((l1, l2)) => out + material::output(builder, l1, l2, frozen, sides::set_of(true, false, false, sides::Side::Material)),
+        None => out,
+    };
+    if threat_block == 0 {
+        return out;
+    }
+    let set = sides::set_of(material.is_some(), true, false, sides::Side::Threats);
+    out + sideblock::output(builder, threat_block, nob, output_buckets, set)
+}
+
+// The side networks' weights, saved after the rest in float (header version 5, src/nnue.h), in the order the
+// engine reads them: the material network's, the threat block's, those given.
+fn material_formats(material: Option<(usize, usize)>, threat_block: usize, threat_slice: usize, line_slice: usize, empty_slice: usize, pawn_slice: usize) -> Vec<SavedFormat> {
+    let mut formats = Vec::new();
+    if material.is_some() {
+        // m0's columns (an input's L1 weights together), its biases, m1's columns (an input's L2 together), its
+        // biases, m2's L2 weights and its bias.
+        formats.extend(material::WEIGHTS.map(SavedFormat::id));
+    }
+    if threat_block > 0 {
+        // Family L's side block: its columns (an input's S together), its S biases, and each output bucket's 2S
+        // weights (the side to move's view first).
+        formats.extend([SavedFormat::id("ltw"), SavedFormat::id("ltb"), SavedFormat::id("lto").transpose()]);
+    }
+    if threat_slice > 0 {
+        // Family L's slice: its columns (an input's S together), in float (the engine quantizes them by QA at load).
+        formats.push(SavedFormat::id("lsw"));
+    }
+    if line_slice > 0 {
+        // Line control's slice: its columns (an input's S together), in float (the engine quantizes them by QA at load).
+        formats.push(SavedFormat::id("lcw"));
+    }
+    if empty_slice > 0 {
+        // Family E's slice: its columns (an input's S together), in float (the engine quantizes them by QA at load).
+        formats.push(SavedFormat::id("esw"));
+    }
+    if pawn_slice > 0 {
+        // The pawn predicates' slice: its columns (an input's S together), in float (the engine quantizes them by QA at load).
+        formats.push(SavedFormat::id("psw"));
+    }
+    formats
+}
+
+// The material network's optimiser settings, and with --material-from its weights from that checkpoint, held
+// fixed there (no gradient reaches them, material.rs; no decay or clipping, so AdamW leaves them as loaded).
+macro_rules! material_setup {
+    ($trainer:expr, $args:expr) => {{
+        let args: &Args = $args;
+        if args.threat_block > 0 {
+            for name in sideblock::WEIGHTS {  // its output weights are chosen by output bucket
+                $trainer.optimiser.set_params_for_weight(name, adamw(args, name, false, name == "lto"));
+            }
+        }
+        if args.threat_slice > 0 {  // part of the first layer: clipped as its weights are (int16 in the engine)
+            $trainer.optimiser.set_params_for_weight("lsw", adamw(args, "lsw", true, false));
+        }
+        if args.line_slice > 0 {  // likewise
+            $trainer.optimiser.set_params_for_weight("lcw", adamw(args, "lcw", true, false));
+        }
+        if args.empty_slice > 0 {  // likewise
+            $trainer.optimiser.set_params_for_weight("esw", adamw(args, "esw", true, false));
+        }
+        if args.pawn_slice > 0 {  // likewise
+            $trainer.optimiser.set_params_for_weight("psw", adamw(args, "psw", true, false));
+        }
+        if args.material.is_some() {
+            for name in material::WEIGHTS {
+                let p = match &args.material_from {
+                    Some(_) => AdamWParams { decay: 0.0, max_weight: 1e6, min_weight: -1e6, ..Default::default() },
+                    None => adamw(args, name, false, false),
+                };
+                $trainer.optimiser.set_params_for_weight(name, p);
+            }
+            if let Some(from) = &args.material_from {
+                std::fs::create_dir_all(&args.out).ok();
+                warm::load_named(&mut $trainer.optimiser, from, &material::WEIGHTS, &args.out);
+            }
+        }
+    }};
+}
+
+// The material network alone (--material-only 1, with --material L1,L2), to be held fixed under a main network
+// afterwards (--material-from): the main net then learns only what material leaves unexplained, and the two
+// outputs' disagreement means something (ROADMAP, Expressive small layers). Its output is M; the piece inputs are
+// read but not used.
+fn train_material(args: &Args) {
+    assert!(args.threat_block == 0, "--material-only: not with --threat-block");
+    let (material, _) = material_plan(args, material::INPUTS);
+    let (l1, l2) = material.expect("--material-only needs --material L1,L2");
+    assert!(args.material_from.is_none(), "--material-only: not with --material-from");
+    let mut trainer = ValueTrainerBuilder::default()
+            .maybe_datapoint_weight_function(weights::getter())
+        .dual_perspective()
+        .optimiser(AdamW)
+        .inputs(sides::WithSides { base: Chess768, material: true, threats: false, lines: false, empty: false, pawns: false, mirrored: false })
+        .save_format(&material_formats(material, 0, 0, 0, 0, 0))
+        .loss_fn(|output, target| output.sigmoid().squared_error(target))
+        .build(|builder, _stm_inputs, _ntm_inputs| material::output(builder, l1, l2, false, 0));
+    material_setup!(trainer, args);
+    run!(trainer, args);
+}
+
 // The pairwise multi-layer network (FunComp's header version 3): king
 // buckets `$inputs` (`$kb` of them, with a factoriser), the first layer's
 // two halves clipped to [0, 1] and multiplied pairwise, then
@@ -602,6 +1099,25 @@ macro_rules! train_multi {
         let hidden = args.hidden;
         let kb: usize = $kb;
         let (l1, l2): (usize, usize) = ($l1, $l2);
+        assert!(!args.ramps, "--ramps: flat nets only (no --layers)");
+        // With the quadratic pairs layer2 reads each output clipped (x), squared (x x x) and the pairs' products: 2.5 x l1.
+        assert!(!args.quadratic || l1 % 2 == 0, "--quadratic: layer1 even");
+        // With the linear term the same without the products: 2 x l1.
+        assert!(!(args.quadratic && args.linear), "--linear: not with --quadratic (its inputs include the linear term)");
+        let l2in = if args.quadratic { l1 * 5 / 2 } else if args.linear { 2 * l1 } else { l1 };
+        let (quadratic, linear) = (args.quadratic, args.linear);
+        let leak = args.leak;
+        assert!(leak == 0.0 || !(quadratic || linear), "--leak: not with --quadratic or --linear");
+        let l1_bias = args.l1_bias;
+        let inputs = $inputs;
+        let (material, frozen_material) = material_plan(args, inputs.side_sets());
+        let threat_block = args.threat_block;
+        let (threat_slice, line_slice, empty_slice, pawn_slice) = (args.threat_slice, args.line_slice, args.empty_slice, args.pawn_slice);
+        assert!(
+            threat_slice % 32 == 0 && line_slice % 32 == 0 && empty_slice % 32 == 0 && pawn_slice % 32 == 0
+                && threat_slice + line_slice + empty_slice + pawn_slice <= hidden / 2,
+            "--threat-slice, --line-slice, --empty-slice, --pawn-slice: multiples of 32, together at most hidden / 2"
+        );
         // A frozen-base run (--init <a layered base> --freeze-base; the author, 2026-10-18): every weight
         // C + M x W, the base mapped by warm.rs map_layered (new output buckets trainable; the later layers
         // too with --train-output).
@@ -611,7 +1127,7 @@ macro_rules! train_multi {
             ("l0b", hidden, hidden),
             ("l1w", nob * l1, nob * l1 * hidden),
             ("l1b", nob * l1, nob * l1),
-            ("l2w", nob * l2, nob * l2 * l1),
+            ("l2w", nob * l2, nob * l2 * l2in),
             ("l2b", nob * l2, nob * l2),
             ("l3w", nob, nob * l2),
             ("l3b", nob, nob),
@@ -619,9 +1135,10 @@ macro_rules! train_multi {
         let (f0, f1, f2, f3, f4) = (frozen.clone(), frozen.clone(), frozen.clone(), frozen.clone(), frozen.clone());
         let (f5, f6, f7, f8) = (frozen.clone(), frozen.clone(), frozen.clone(), frozen.clone());
         let mut trainer = ValueTrainerBuilder::default()
+            .maybe_datapoint_weight_function(weights::getter())
             .dual_perspective()
             .optimiser(AdamW)
-            .inputs($inputs)
+            .inputs(inputs)
             .output_buckets($outputs)
             .save_format(&[
                 SavedFormat::id("l0w")
@@ -638,7 +1155,7 @@ macro_rules! train_multi {
                 SavedFormat::id("l2b").transform(move |_, w| effective(&f6, "l2b", &w)),
                 SavedFormat::id("l3w").transform(move |_, w| effective(&f7, "l3w", &w)).transpose(),
                 SavedFormat::id("l3b").transform(move |_, w| effective(&f8, "l3b", &w)),
-            ])
+            ].into_iter().chain(material_formats(material, threat_block, threat_slice, line_slice, empty_slice, pawn_slice)).collect::<Vec<_>>())
             .loss_fn(|output, target| output.sigmoid().squared_error(target))
             .build(|builder, stm_inputs, ntm_inputs, output_buckets| {
                 // With king buckets the factoriser starts where a flat net's first layer would (normal, sd
@@ -657,27 +1174,84 @@ macro_rules! train_multi {
                 l0.weights = freeze_node(builder, &frozen, "l0w", l0.weights, Shape::new(hidden, 768 * kb));
                 l0.bias = freeze_node(builder, &frozen, "l0b", l0.bias, Shape::new(hidden, 1));
                 l0.weights = l0.weights + l0f.repeat(kb);
-                let mut w1 = builder.new_affine("l1", hidden, nob * l1);
+                let mut w1 = l1_affine(builder, hidden, nob * l1, l1_bias);
                 w1.weights = freeze_node(builder, &frozen, "l1w", w1.weights, Shape::new(nob * l1, hidden));
                 w1.bias = freeze_node(builder, &frozen, "l1b", w1.bias, Shape::new(nob * l1, 1));
-                let mut w2 = builder.new_affine("l2", l1, nob * l2);
-                w2.weights = freeze_node(builder, &frozen, "l2w", w2.weights, Shape::new(nob * l2, l1));
+                let mut w2 = builder.new_affine("l2", l2in, nob * l2);
+                w2.weights = freeze_node(builder, &frozen, "l2w", w2.weights, Shape::new(nob * l2, l2in));
                 w2.bias = freeze_node(builder, &frozen, "l2b", w2.bias, Shape::new(nob * l2, 1));
                 let mut w3 = builder.new_affine("l3", l2, nob);
                 w3.weights = freeze_node(builder, &frozen, "l3w", w3.weights, Shape::new(nob, l2));
                 w3.bias = freeze_node(builder, &frozen, "l3b", w3.bias, Shape::new(nob, 1));
                 // The two halves of each side's first layer, clipped, multiplied.
                 let ft = |input, start, end| l0.slice(start, end).forward(input).crelu();
-                let stm = ft(stm_inputs, 0, hidden / 2) * ft(stm_inputs, hidden / 2, hidden);
-                let ntm = ft(ntm_inputs, 0, hidden / 2) * ft(ntm_inputs, hidden / 2, hidden);
-                let h1 = w1.forward(stm.concat(ntm)).select(output_buckets).screlu();
+                // With --threat-slice, family L's inputs (the threat block's side-input set) into the first neurons of
+                // the first half, before their activation: a threat meets the pieces through each neuron's partner.
+                // With --line-slice, line control's inputs into the next neurons likewise. Their weights start at
+                // zero, so the net starts as the one without.
+                let slice_of = |width: usize, side: sides::Side, inputs: usize, max_active: usize, name: &str| {
+                    (width > 0).then(|| {
+                        let (m, t, l) = (material.is_some(), threat_block > 0 || threat_slice > 0, line_slice > 0);
+                        let set = match side {
+                            sides::Side::Empty => sides::empty_set(m, t, l),
+                            sides::Side::Pawns => sides::pawn_set(m, t, l, empty_slice > 0),
+                            _ => sides::set_of(m, t, l, side),
+                        };
+                        let (us, them) = sides::names(set);
+                        let us = builder.new_sparse_input(&us, Shape::new(inputs, 1), max_active);
+                        let them = builder.new_sparse_input(&them, Shape::new(inputs, 1), max_active);
+                        let w = builder.new_weights(name, Shape::new(width, inputs), InitSettings::Zeroed);
+                        (w, us, them)
+                    })
+                };
+                let threats = slice_of(threat_slice, sides::Side::Threats, sideblock::INPUTS, sideblock::MAX_ACTIVE, "lsw");
+                let lines = slice_of(line_slice, sides::Side::Lines, pairs::LINE_FEATURES, pairs::LINE_MAX, "lcw");
+                // With --empty-slice, family E's inputs into the neurons between family L's and line control's.
+                let empties =
+                    slice_of(empty_slice, sides::Side::Empty, squares::EMPTY_CONTROL_FEATURES, squares::EMPTY_CONTROL_MAX, "esw");
+                // With --pawn-slice, the pawn predicates into the neurons after line control's.
+                let pawn_cols = slice_of(pawn_slice, sides::Side::Pawns, pawns::PAWN_FEATURES, pawns::PAWN_MAX, "psw");
+                // The first half: each slice's neurons with its inputs' columns added, then the rest, each clipped.
+                let first = |input, view: usize| {
+                    let mut at = 0;
+                    let mut parts = Vec::new();
+                    for (width, slice) in [(threat_slice, threats), (empty_slice, empties), (line_slice, lines), (pawn_slice, pawn_cols)] {
+                        if let Some((w, us, them)) = slice {
+                            let side = if view == 0 { us } else { them };
+                            parts.push((l0.slice(at, at + width).forward(input) + w.matmul(side)).crelu());
+                            at += width;
+                        }
+                    }
+                    parts.push(l0.slice(at, hidden / 2).forward(input).crelu());
+                    let mut x = parts[0];
+                    for p in &parts[1..] {
+                        x = x.concat(*p);
+                    }
+                    x
+                };
+                let stm = first(stm_inputs, 0) * ft(stm_inputs, hidden / 2, hidden);
+                let ntm = first(ntm_inputs, 1) * ft(ntm_inputs, hidden / 2, hidden);
+                let z1 = w1.forward(stm.concat(ntm)).select(output_buckets);
+                let h1 = if quadratic {
+                    let c = z1.crelu();
+                    let products = c.slice_rows(0, l1 / 2) * c.slice_rows(l1 / 2, l1);
+                    c.concat(z1.screlu()).concat(products)
+                } else if linear {
+                    z1.crelu().concat(z1.screlu())
+                } else if leak > 0.0 {
+                    z1.leaky_screlu(leak)
+                } else {
+                    z1.screlu()
+                };
                 let h2 = w2.forward(h1).select(output_buckets).screlu();
-                w3.forward(h2).select(output_buckets)
+                let out = w3.forward(h2).select(output_buckets);
+                with_side(builder, out, output_buckets, nob, material, frozen_material, threat_block)
             });
         set_adamw!(trainer, args, "l0w": true, false; "l0f": true, false; "l0b": false, false;
             "l1w": false, true; "l1b": false, true; "l2w": false, true; "l2b": false, true;
             "l3w": false, true; "l3b": false, true);
         frozen_params!(trainer, frozen);
+        material_setup!(trainer, args);
         run!(trainer, args, args.queue, frozen.clone());
     }};
 }
@@ -692,16 +1266,37 @@ macro_rules! train_multi {
 // nothing to learn from (2026-10-15).
 macro_rules! train_multi_extras {
     ($args:expr, $base:expr, $mirrored:expr, $ob:literal, $l1:expr, $l2:expr) => {{
+        train_multi_extras!($args, $base, $mirrored, MaterialCount::<$ob>, $ob, $l1, $l2)
+    }};
+    // Other output buckets ($outputs, $nob of them): the endgame types after the material buckets.
+    ($args:expr, $base:expr, $mirrored:expr, $outputs:expr, $nob:expr, $l1:expr, $l2:expr) => {{
         let args: &Args = $args;
         let hidden = args.hidden;
         let base = $base;
         let base_inputs = base.num_inputs();
-        let inputs = extras(args, base, $mirrored, true);
+        // With --pawn-slice the predicates' side-input set beside the extras (test 187's combination, 11-09): the
+        // only side set this path takes; without it, no side sets, the inputs as before.
+        let pawn_slice = args.pawn_slice;
+        assert!(pawn_slice % 32 == 0 && pawn_slice < hidden / 2, "--pawn-slice: a multiple of 32, under hidden / 2");
+        let inputs = sides::WithSides {
+            base: extras(args, base, $mirrored, true),
+            material: false, threats: false, lines: false, empty: false,
+            pawns: pawn_slice > 0,
+            mirrored: $mirrored,
+        };
         let total = inputs.num_inputs();
         // The predicates' factoriser (pawns.rs), the last block: folded into their per-square weights.
-        let pf = if inputs.pawns && inputs.pawn_factorised { pawns::PAWN_FACTORISER } else { 0 };
+        let pf = if inputs.base.pawns && inputs.base.pawn_factorised { pawns::PAWN_FACTORISER } else { 0 };
+        // Family A's factoriser (test 204), the last block, after the predicates': folded into its per-square weights.
+        let af = inputs.base.attack_factor_size();
+        let attack_bits = inputs.base.attack_states;
+        let attack_at = inputs.base.attack_offset();
         let (l1, l2): (usize, usize) = ($l1, $l2);
-        let nob: usize = $ob;
+        let nob: usize = $nob;
+        assert!(!args.quadratic, "--quadratic: not with extra inputs yet");
+        let leak = args.leak;
+        let l1_bias = args.l1_bias;
+        assert!(!args.linear, "--linear: not with extra inputs yet");
         // A frozen-base run from a layered base (warm.rs map_layered): the extras' columns trainable, the
         // base's first layer as it was; the later layers too with --train-output.
         let frozen = frozen_base(args, &[
@@ -717,17 +1312,19 @@ macro_rules! train_multi_extras {
         let (f0, f2, f3, f4) = (frozen.clone(), frozen.clone(), frozen.clone(), frozen.clone());
         let (f5, f6, f7, f8) = (frozen.clone(), frozen.clone(), frozen.clone(), frozen.clone());
         let mut trainer = ValueTrainerBuilder::default()
+            .maybe_datapoint_weight_function(weights::getter())
             .dual_perspective()
             .optimiser(AdamW)
             .inputs(inputs)
-            .output_buckets(MaterialCount::<$ob>)
+            .output_buckets($outputs)
             .save_format(&[
                 SavedFormat::id("l0w")
                     .transform(move |_store, weights| {
                         let weights = effective(&f0, "l0w", &weights);
                         let h = weights.len() / total;
-                        let shared = total - pf;
-                        (0..(total - 768 - pf) * h)
+                        let shared = total - af - pf;
+                        let attack_shared = total - af;
+                        (0..(total - 768 - pf - af) * h)
                             .map(|e| {
                                 let (j, i) = (e / h, e % h);
                                 let own = weights[(768 + j) * h + i];
@@ -736,6 +1333,9 @@ macro_rules! train_multi_extras {
                                 } else if pf > 0 && j < base_inputs + pawns::PAWN_FEATURES {
                                     // (predicate x 2 + colour) x 64 + square: its predicate and colour's shared weight
                                     own + weights[(shared + (j - base_inputs) / 64) * h + i]
+                                } else if af > 0 && j >= attack_at && j < attack_at + squares::attack_size(attack_bits) {
+                                    // family A: its state's shared weight
+                                    own + weights[(attack_shared + squares::attack_factor(attack_bits, j - attack_at)) * h + i]
                                 } else {
                                     own
                                 }
@@ -751,13 +1351,13 @@ macro_rules! train_multi_extras {
                 SavedFormat::id("l2b").transform(move |_, w| effective(&f6, "l2b", &w)),
                 SavedFormat::id("l3w").transform(move |_, w| effective(&f7, "l3w", &w)).transpose(),
                 SavedFormat::id("l3b").transform(move |_, w| effective(&f8, "l3b", &w)),
-            ])
+            ].into_iter().chain(material_formats(None, 0, 0, 0, 0, pawn_slice)).collect::<Vec<_>>())
             .loss_fn(|output, target| output.sigmoid().squared_error(target))
             .build(|builder, stm_inputs, ntm_inputs, output_buckets| {
                 let mut l0 = builder.new_affine("l0", total, hidden);
                 l0.weights = freeze_node(builder, &frozen, "l0w", l0.weights, Shape::new(hidden, total));
                 l0.bias = freeze_node(builder, &frozen, "l0b", l0.bias, Shape::new(hidden, 1));
-                let mut w1 = builder.new_affine("l1", hidden, nob * l1);
+                let mut w1 = l1_affine(builder, hidden, nob * l1, l1_bias);
                 w1.weights = freeze_node(builder, &frozen, "l1w", w1.weights, Shape::new(nob * l1, hidden));
                 w1.bias = freeze_node(builder, &frozen, "l1b", w1.bias, Shape::new(nob * l1, 1));
                 let mut w2 = builder.new_affine("l2", l1, nob * l2);
@@ -767,9 +1367,26 @@ macro_rules! train_multi_extras {
                 w3.weights = freeze_node(builder, &frozen, "l3w", w3.weights, Shape::new(nob, l2));
                 w3.bias = freeze_node(builder, &frozen, "l3b", w3.bias, Shape::new(nob, 1));
                 let ft = |input, start, end| l0.slice(start, end).forward(input).crelu();
-                let stm = ft(stm_inputs, 0, hidden / 2) * ft(stm_inputs, hidden / 2, hidden);
-                let ntm = ft(ntm_inputs, 0, hidden / 2) * ft(ntm_inputs, hidden / 2, hidden);
-                let h1 = w1.forward(stm.concat(ntm)).select(output_buckets).screlu();
+                // With --pawn-slice the predicates into the first neurons of the first half, before their
+                // activation, as train_multi's slices (weights from zero: the net starts as the one without).
+                let pawn_cols = (pawn_slice > 0).then(|| {
+                    let (us, them) = sides::names(0);
+                    let us = builder.new_sparse_input(&us, Shape::new(pawns::PAWN_FEATURES, 1), pawns::PAWN_MAX);
+                    let them = builder.new_sparse_input(&them, Shape::new(pawns::PAWN_FEATURES, 1), pawns::PAWN_MAX);
+                    let w = builder.new_weights("psw", Shape::new(pawn_slice, pawns::PAWN_FEATURES), InitSettings::Zeroed);
+                    (w, us, them)
+                });
+                let first = |input, view: usize| match pawn_cols {
+                    Some((w, us, them)) => {
+                        let side = if view == 0 { us } else { them };
+                        (l0.slice(0, pawn_slice).forward(input) + w.matmul(side)).crelu().concat(ft(input, pawn_slice, hidden / 2))
+                    }
+                    None => ft(input, 0, hidden / 2),
+                };
+                let stm = first(stm_inputs, 0) * ft(stm_inputs, hidden / 2, hidden);
+                let ntm = first(ntm_inputs, 1) * ft(ntm_inputs, hidden / 2, hidden);
+                let z1 = w1.forward(stm.concat(ntm)).select(output_buckets);
+                let h1 = if leak > 0.0 { z1.leaky_screlu(leak) } else { z1.screlu() };
                 let h2 = w2.forward(h1).select(output_buckets).screlu();
                 w3.forward(h2).select(output_buckets)
             });
@@ -788,8 +1405,10 @@ macro_rules! train_multi_extras {
 }
 
 fn train_flat(args: &Args) {
+    assert!(!args.ramps, "--ramps: with output buckets (--output-buckets 8)");
     let hidden = args.hidden;
     let mut trainer = ValueTrainerBuilder::default()
+            .maybe_datapoint_weight_function(weights::getter())
         .dual_perspective()
         .optimiser(AdamW)
         .inputs(Chess768)
@@ -828,6 +1447,7 @@ macro_rules! train_extras {
         let inputs = extras(args, base, $mirrored, true);
         let total = inputs.num_inputs();
         let nob: usize = $nob;
+        assert!(!args.ramps, "--ramps: not with extra inputs yet");
         let frozen = frozen_base(args, &[
             ("l0w", hidden, total * hidden),
             ("l0b", hidden, hidden),
@@ -836,6 +1456,7 @@ macro_rules! train_extras {
         ]);
         let (f0, f1, f2, f3) = (frozen.clone(), frozen.clone(), frozen.clone(), frozen.clone());
         let mut trainer = ValueTrainerBuilder::default()
+            .maybe_datapoint_weight_function(weights::getter())
             .dual_perspective()
             .optimiser(AdamW)
             .inputs(inputs)
@@ -918,6 +1539,21 @@ fn print_all<I: SparseInputType<RequiredDataType = ChessBoard> + Copy>(args: &Ar
             }
         };
         println!("bucket {bucket}");
+        if args.material.is_some() {
+            material::print(fen);
+        }
+        if args.line_slice > 0 {
+            pairs::print_lines(fen, mirrored);
+        }
+        if args.empty_slice > 0 {
+            squares::print_empty(fen, mirrored);
+        }
+        if args.pawn_slice > 0 {
+            pawns::print_slice(fen, mirrored);
+        }
+        if args.threat_block > 0 || args.threat_slice > 0 {
+            sideblock::print(fen, mirrored);
+        }
     }
 }
 
@@ -933,6 +1569,7 @@ fn coverage_run<B: SparseInputType<RequiredDataType = ChessBoard>>(args: &Args, 
         output_endgame: args.output_endgame,
         steps: (args.superbatches * args.batches * args.batch_size) as u64,
         starved: args.starved,
+        dump: args.coverage_dump.clone(),
     };
     if args.any_extras() {
         coverage::report(&extras(args, base, mirrored, false), &o);
@@ -943,6 +1580,9 @@ fn coverage_run<B: SparseInputType<RequiredDataType = ChessBoard>>(args: &Args, 
 
 fn main() {
     let args = parse_args();
+    if let Some(path) = &args.position_weights {
+        weights::load(path);
+    }
     if let Some((input, output)) = &args.convert {
         kingstate::convert(input, output);
         return;
@@ -960,6 +1600,9 @@ fn main() {
             "flat" => coverage_run(&args, ChessBucketsMirrored::new(flat_mirrored), true, 1),
             "seven" => coverage_run(&args, ChessBucketsMirrored::new(SEVEN), true, get_num_buckets(&SEVEN)),
             "ten" => coverage_run(&args, ChessBucketsMirrored::new(TEN), true, get_num_buckets(&TEN)),
+            "eleven" => coverage_run(&args, ChessBucketsMirrored::new(ELEVEN), true, get_num_buckets(&ELEVEN)),
+            "seven-queens" => coverage_run(&args, seven_queens(), true, 2 * get_num_buckets(&SEVEN)),
+            "seven-kings" => coverage_run(&args, seven_kings(), true, kings::REGIONS * get_num_buckets(&SEVEN)),
             "seven-unmirrored" => {
                 coverage_run(&args, ChessBuckets::new(SEVEN_UNMIRRORED), false, get_num_buckets(&SEVEN_UNMIRRORED))
             }
@@ -976,6 +1619,9 @@ fn main() {
             "flat" => print_all(&args, ChessBucketsMirrored::new(flat_mirrored), true),
             "seven" => print_all(&args, ChessBucketsMirrored::new(SEVEN), true),
             "ten" => print_all(&args, ChessBucketsMirrored::new(TEN), true),
+            "eleven" => print_all(&args, ChessBucketsMirrored::new(ELEVEN), true),
+            "seven-queens" => print_all(&args, seven_queens(), true),
+            "seven-kings" => print_all(&args, seven_kings(), true),
             "seven-unmirrored" => print_all(&args, ChessBuckets::new(SEVEN_UNMIRRORED), false),
             "kingstate" | "kinglocation" | "kingstate12" | "kingstate8" => {
                 print_all(&args, kingstate::KingStateBuckets::named(&args.buckets), true)
@@ -985,21 +1631,55 @@ fn main() {
         return;
     }
     assert!(!args.pawn_factoriser || (args.layers.is_some() && args.pawns), "--pawn-factoriser: with --pawns and --layers only");
+    assert!(args.attack_states == 0 || args.layers.is_some(), "--attack-states: with --layers only (its factoriser is folded in that path)");
+    if args.material_only {
+        train_material(&args);
+        return;
+    }
+    // The pawn slice alone with --layers and full-width extras: train_multi_extras takes it (below).
+    let pawn_slice_with_extras = args.pawn_slice > 0 && args.layers.is_some() && args.any_extras() && args.material.is_none()
+        && args.threat_block == 0 && args.threat_slice == 0 && args.line_slice == 0 && args.empty_slice == 0;
+    if (args.material.is_some() || args.threat_block > 0 || args.threat_slice > 0 || args.line_slice > 0 || args.empty_slice > 0
+        || args.pawn_slice > 0) && !pawn_slice_with_extras
+    {
+        // The side networks beside the main network, any combination of them (sides.rs): the material network,
+        // family L's side block (with --layers). The production shapes only, without
+        // extras, so far.
+        assert!(
+            !args.any_extras() && !args.output_kingstate && !args.output_endgame,
+            "--material / --threat-block: no extras or other output buckets yet"
+        );
+        let (m, t) = (args.material.is_some(), args.threat_block > 0 || args.threat_slice > 0);
+        let (l, e, p) = (args.line_slice > 0, args.empty_slice > 0, args.pawn_slice > 0);
+        let flat = sides::WithSides { base: ChessBucketsMirrored::new(flat_mirrored), material: m, threats: t, lines: l, empty: e, pawns: p, mirrored: true };
+        let seven = sides::WithSides { base: ChessBucketsMirrored::new(SEVEN), material: m, threats: t, lines: l, empty: e, pawns: p, mirrored: true };
+        let queens = sides::WithSides { base: seven_queens(), material: m, threats: t, lines: l, empty: e, pawns: p, mirrored: true };
+        let eleven = sides::WithSides { base: ChessBucketsMirrored::new(ELEVEN), material: m, threats: t, lines: l, empty: e, pawns: p, mirrored: true };
+        match (args.layers, args.buckets.as_str(), args.output_buckets) {
+            (Some((l1, l2)), "seven", 8) => train_multi!(&args, seven, get_num_buckets(&SEVEN), 8, l1, l2),
+            (Some((l1, l2)), "seven-queens", 8) => train_multi!(&args, queens, 2 * get_num_buckets(&SEVEN), 8, l1, l2),
+            (Some((l1, l2)), "eleven", 8) => train_multi!(&args, eleven, get_num_buckets(&ELEVEN), 8, l1, l2),
+            (Some((l1, l2)), "flat", 8) => train_multi!(&args, flat, 1, 8, l1, l2),
+            (None, "flat", 8) => train_bucketed!(&args, flat, 1, 8),
+            (None, "seven", 8) => train_bucketed!(&args, seven, get_num_buckets(&SEVEN), 8),
+            (l, b, o) => panic!("--material / --threat-block: not with --layers {l:?} --buckets {b} --output-buckets {o}"),
+        }
+        return;
+    }
     if let Some((l1, l2)) = args.layers {
         if args.output_endgame || args.output_kingstate {
-            // The endgame types' output buckets under later layers (the author, 2026-10-18); seven king buckets only.
-            assert!(args.output_endgame && !args.output_kingstate && !args.any_extras(), "with --layers: --output-endgame alone");
-            match (args.buckets.as_str(), args.output_buckets) {
-                ("seven", 8) => train_multi!(
-                    &args,
-                    ChessBucketsMirrored::new(SEVEN),
-                    get_num_buckets(&SEVEN),
-                    endgame::EndgameOutput::<8, false>::default(),
-                    8 + 3,
-                    l1,
-                    l2
-                ),
-                (b, o) => panic!("unsupported with --layers --output-endgame: --buckets {b} --output-buckets {o}"),
+            // The endgame types' output buckets under later layers (the author, 2026-10-18); since 11-08 (test 187's
+            // combination) with eleven king buckets and the full-width extras too.
+            assert!(args.output_endgame && !args.output_kingstate, "with --layers: --output-endgame, not --output-kingstate");
+            let eg = || endgame::EndgameOutput::<8, false>::default();
+            match (args.buckets.as_str(), args.output_buckets, args.any_extras()) {
+                ("seven", 8, false) => train_multi!(&args, ChessBucketsMirrored::new(SEVEN), get_num_buckets(&SEVEN), eg(), 8 + 3, l1, l2),
+                ("eleven", 8, false) => {
+                    train_multi!(&args, ChessBucketsMirrored::new(ELEVEN), get_num_buckets(&ELEVEN), eg(), 8 + 3, l1, l2)
+                }
+                ("seven", 8, true) => train_multi_extras!(&args, ChessBucketsMirrored::new(SEVEN), true, eg(), 8 + 3, l1, l2),
+                ("eleven", 8, true) => train_multi_extras!(&args, ChessBucketsMirrored::new(ELEVEN), true, eg(), 8 + 3, l1, l2),
+                (b, o, x) => panic!("unsupported with --layers --output-endgame: --buckets {b} --output-buckets {o} (extras {x})"),
             }
             return;
         }
@@ -1008,6 +1688,9 @@ fn main() {
             match (args.buckets.as_str(), args.output_buckets) {
                 ("flat", 8) => train_multi_extras!(&args, ChessBucketsMirrored::new(flat_mirrored), true, 8, l1, l2),
                 ("seven", 8) => train_multi_extras!(&args, ChessBucketsMirrored::new(SEVEN), true, 8, l1, l2),
+                ("seven-queens", 8) => train_multi_extras!(&args, seven_queens(), true, 8, l1, l2),
+                ("seven-kings", 8) => train_multi_extras!(&args, seven_kings(), true, 8, l1, l2),
+                ("eleven", 8) => train_multi_extras!(&args, ChessBucketsMirrored::new(ELEVEN), true, 8, l1, l2),
                 ("kingstate" | "kinglocation" | "kingstate12" | "kingstate8", 8) => {
                     train_multi_extras!(&args, kingstate::KingStateBuckets::named(&args.buckets), true, 8, l1, l2)
                 }
@@ -1021,6 +1704,9 @@ fn main() {
             ("seven", 1) => train_multi!(&args, ChessBucketsMirrored::new(SEVEN), get_num_buckets(&SEVEN), 1, l1, l2),
             ("seven", 8) => train_multi!(&args, ChessBucketsMirrored::new(SEVEN), get_num_buckets(&SEVEN), 8, l1, l2),
             ("ten", 8) => train_multi!(&args, ChessBucketsMirrored::new(TEN), get_num_buckets(&TEN), 8, l1, l2),
+            ("eleven", 8) => train_multi!(&args, ChessBucketsMirrored::new(ELEVEN), get_num_buckets(&ELEVEN), 8, l1, l2),
+            ("seven-queens", 8) => train_multi!(&args, seven_queens(), 2 * get_num_buckets(&SEVEN), 8, l1, l2),
+            ("seven-kings", 8) => train_multi!(&args, seven_kings(), kings::REGIONS * get_num_buckets(&SEVEN), 8, l1, l2),
             // King labels and the unmirrored buckets under later layers (the author, 2026-10-17: the first layer's
             // block is chosen by king state or square; the later layers don't care which; engine and packer
             // already read the pair; tools/nnue/check-nets.sh holds each to the engine's evaluation).

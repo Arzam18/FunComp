@@ -1,4 +1,5 @@
 #pragma once
+#include "tree_tag.h"
 #include "eval.h"
 #include "position.h"
 #include "pruning.h"
@@ -152,7 +153,7 @@ private:
     };
     static_assert(sizeof(Cluster) == 64);
 
-    std::unique_ptr<Cluster[]> clusters_;
+    nnue::LineVector<Cluster> clusters_;  // on 2 MB pages where the system has them
     std::size_t size_ = 0;  // clusters
     std::size_t mask_ = 0;
     int generation_ = 0;  // 5 bits, wrapping
@@ -160,6 +161,7 @@ private:
 
 class ContLog;  // cont_log.h
 class TreeSampler;  // tree_sample.h
+class TreeTagger;   // tree_sample.h (the tags: tree_tag.h)
 // Continuation logging is compiled in only with -DCONT_LOG=ON (CMake).
 #ifdef CONT_LOG
 inline constexpr bool CONT_LOG_BUILD = true;
@@ -223,6 +225,10 @@ public:
     // A root move the coming searches leave out (Move{}: none), for
     // gendata's castlelong; with no other legal move, the result may be it.
     void avoid_at_root(Move m) { avoid_root_ = m; }
+    // Below a root with more pieces than the tables hold, the searches
+    // probe positions of at most this many pieces (gendata tbsearch=; 0:
+    // as many as the tables hold). A root the tables hold probes as before.
+    void limit_tb_search(int pieces) { tb_search_pieces_ = pieces; }
     // Clears what this searcher learned, but not the hash table.
     void clear_history();
 
@@ -357,6 +363,17 @@ public:
     // Tree sampling (tree_sample.h): positions where the search reads its static evaluation, written by
     // `sampler`; null turns it off. Research builds only (CONT_LOG), as the continuation log.
     void set_tree_sample(TreeSampler* sampler) { tree_sample_ = sampler; }
+    // Tree-position tags (tree_tag.h, tree_sample.h's TreeTagger): sampled evaluation reads tagged with their
+    // decisions and outcome; null turns it off. Research builds only (CONT_LOG).
+    void set_tree_tags(TreeTagger* tagger) { tree_tags_ = tagger; cur_tag_ = nullptr; }
+    // The hard time limit a search of `pos` with these limits would get (ms; 0: none), without searching (treereplay:
+    // which stop ended a game's search).
+    long long hard_limit_ms(const Position& pos, const SearchLimits& limits) {
+        set_time_limits(pos, limits);
+        const long long h = hard_ms_;
+        soft_ms_ = hard_ms_ = 0;
+        return h;
+    }
 
 private:
     using Clock = std::chrono::steady_clock;
@@ -467,22 +484,28 @@ private:
     bool stopped_ = false;
     std::atomic<bool> stop_request_{false};  // see request_stop()
     Clock::time_point start_;
-    long long soft_ms_ = 0, hard_ms_ = 0;  // 0 = unlimited
-    // The soft limit counts from limit_base_ms_ (0, the start, except after
-    // a ponderhit); the hard limit is from the start, being checked often.
-    long long limit_base_ms_ = 0;
+    long long soft_ms_ = 0, hard_ms_ = 0;  // 0 = unlimited; both from the start
     // While pondering, the time limits wait here for the ponderhit, when
-    // check_ponderhit (on the search thread) applies them, counted from
-    // that moment.
+    // check_ponderhit (on the search thread) applies them, counted from the
+    // search's start: the time pondered counts as the move's own (FunHouse's
+    // fix, 2026-10-31), so a long ponder ends at once, and a pondered move
+    // never takes more of the clock than an unpondered one would. Counted
+    // from the ponderhit, a hit in the middle of a deep iteration ran on
+    // towards the hard limit: on a 1+0 clock with 40 s left, after 3 s of
+    // pondering, 3.41, 3.63 and 4.81 s against 1.31, 3.60 and 0.97 unpondered.
+    // Meanwhile each iteration is judged as on the clock (its stability, the
+    // soft limit): one that would have stopped the search there sets
+    // stop_on_ponderhit_, and the search stops at the hit, not at the end of
+    // the iteration under way.
     std::atomic<bool> ponderhit_{false};
-    bool pondering_ = false;
+    bool pondering_ = false, stop_on_ponderhit_ = false;
     long long ponder_soft_ms_ = 0, ponder_hard_ms_ = 0;
     void check_ponderhit() {
         if (pondering_ && ponderhit_received()) {
             pondering_ = false;
-            limit_base_ms_ = elapsed_ms();
             soft_ms_ = ponder_soft_ms_;
-            hard_ms_ = limit_base_ms_ + ponder_hard_ms_;
+            hard_ms_ = ponder_hard_ms_;
+            if (stop_on_ponderhit_) stopped_ = true;
         }
     }
     Move root_best_{};
@@ -499,6 +522,9 @@ private:
     // path. Repetitions are only looked for from there on: a position
     // "repeated" across a null move was never reached over the board.
     std::size_t null_barrier_ = 0;
+    // Index of the root in keys_ (the game's earlier positions come before
+    // it): is_draw counts a position before it only at its third occurrence.
+    std::size_t root_index_ = 0;
 
     // Tablebases (see tablebase.h). tb_pieces_: the search probes positions
     // with at most this many pieces (0: no probing). When the root itself is
@@ -507,6 +533,7 @@ private:
     // worth (NO_EVAL otherwise), reported instead of a search score that
     // isn't a mate.
     int tb_pieces_ = 0;
+    int tb_search_pieces_ = 0;  // limit_tb_search
     std::uint64_t tb_hits_ = 0;
     std::vector<Move> root_moves_;
     int root_tb_score_ = NO_EVAL;
@@ -541,8 +568,17 @@ private:
     std::vector<std::uint64_t> label_rates_;  // by depth; see set_label_sampling
     std::uint64_t rng_ = 0x9e3779b97f4a7c15ULL;
 
+    // negamax and qsearch are thin wrappers of their bodies (search.cpp): in a research build with tree tags on,
+    // each node owns a TreeTag while its body runs; otherwise they only forward.
     int negamax(Position& pos, int depth, int alpha, int beta, int ply, bool cut_node);
     int qsearch(Position& pos, int alpha, int beta, int ply);
+#ifdef CONT_LOG
+    int negamax_body(Position& pos, int depth, int alpha, int beta, int ply, bool cut_node);
+    int qsearch_body(Position& pos, int alpha, int beta, int ply);
+#endif
+    void tag_open(char kind, const Position& pos, int depth, int ply, int raw_eval, int corr, int eval, int alpha,
+                  int beta, int node_type, int tt_bound, int tt_depth, bool eval_tt, bool improving, bool tt_pv);
+    void tag_finish(TreeTag& tag, int score);
     bool improving(int ply, int eval) const;
     int& correction_entry(const Position& pos) {
         return pawn_corr_[static_cast<std::size_t>(pos.side_to_move()) * CORR_SIZE +
@@ -571,8 +607,23 @@ private:
     // would count the same decisions twice.
     std::uint64_t next_random();
     bool sample_verify();
+#ifdef CONT_LOG
+    void count_tried(prune::Heuristic h) {
+        if (!verify_depth_) ++stats_.c[h].tried;
+        if (cur_tag_ && cur_tag_->on) cur_tag_->count(h, false);
+    }
+    void count_fired(prune::Heuristic h) {
+        if (!verify_depth_) ++stats_.c[h].fired;
+        if (cur_tag_ && cur_tag_->on) cur_tag_->fire(h);
+    }
+#else  // a release build: as before the tags (11-28: their dead code still moved the release's codegen)
     void count_tried(prune::Heuristic h) { if (!verify_depth_) ++stats_.c[h].tried; }
     void count_fired(prune::Heuristic h) { if (!verify_depth_) ++stats_.c[h].fired; }
+#endif
+    // A decision's distance at the current node (tree tags; tree_tag.h's sign convention).
+    void tag_distance(prune::Heuristic h, int d) {
+        if (CONT_LOG_BUILD && cur_tag_ && cur_tag_->on) cur_tag_->distance(h, d);
+    }
     void count_feature(prune::Feature f, bool acted) {
         if (verify_depth_) return;
         ++stats_.f[f].tried;
@@ -629,5 +680,7 @@ private:
     ContLog* cont_log_ = nullptr;
     bool qs_plain_ = false;  // quiescence(..., plain): no hash cutoffs or sharpened stand-pats
     TreeSampler* tree_sample_ = nullptr;
+    TreeTagger* tree_tags_ = nullptr;  // tree-position tags (research builds), and the current node's tag
+    TreeTag* cur_tag_ = nullptr;
     std::vector<ContNode*> cont_open_;
 };

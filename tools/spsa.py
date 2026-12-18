@@ -13,7 +13,7 @@ gets a line per finished iteration and running again resumes from its last line
 
     python3 tools/spsa.py --engine <TUNE build> --params tools/spsa/<set>.csv --iterations 2000 \\
         --book <book.epd> --state matches/spsa-<name>.csv --fastchess <fastchess> \\
-        [--tc 8+0.08] [--pairs 8] [--workers 8] [--concurrency 4] [--option Name=Value ...]
+        [--tc 8+0.08] [--nodes N] [--pairs 8] [--workers 8] [--concurrency 4] [--option Name=Value ...]
 """
 import argparse
 import csv
@@ -50,6 +50,9 @@ def main():
     a.add_argument("--state", required=True)
     a.add_argument("--fastchess", required=True)
     a.add_argument("--tc", default="8+0.08")
+    a.add_argument("--nodes", type=int, default=0,
+                   help="go nodes N for both engines (a frame at fixed nodes, e.g. Rd with the Frame* options and "
+                        "--tc 600+6, as tools/ladder.ps1 plays it; test 228, 2026-11-22); 0: the clock alone")
     a.add_argument("--hash", type=int, default=16)
     a.add_argument("--pairs", type=int, default=8, help="game pairs an iteration (each opening with both colours)")
     a.add_argument("--workers", type=int, default=8, help="fastchess processes at once")
@@ -109,7 +112,8 @@ def main():
             minus.append(f"option.{n}={round_stochastic(clamp(theta[n] - ck[n] * delta[n], n))}")
         args = ([fastchess, "-engine", f"cmd={engine}", "name=plus"] + plus +
                 ["-engine", f"cmd={engine}", "name=minus"] + minus +
-                ["-each", f"tc={o.tc}", f"option.Hash={o.hash}"] + [f"option.{x}" for x in o.option] +
+                ["-each", f"tc={o.tc}"] + ([f"nodes={o.nodes}"] if o.nodes else []) + [f"option.Hash={o.hash}"] +
+                [f"option.{x}" for x in o.option] +
                 ["-openings", f"file={book}", f"format={fmt}", "order=random",
                  "-srand", str(random.randrange(2000000000)),
                  "-rounds", str(o.pairs), "-games", "2", "-repeat",
