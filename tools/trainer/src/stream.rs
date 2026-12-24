@@ -28,6 +28,54 @@ use bullet_trainer::reader::DataReader;
 const RECORD: usize = std::mem::size_of::<ChessBoard>();
 const _: () = assert!(RECORD == 32);
 
+// The stream reads around the file cache on Windows (the author, 2026-10-30): read through it, a data set larger than
+// memory (r12345's 141 GB) leaves what was read in the cache as memory in use (14.8 GB during t168-sd), though each
+// chunk is read once a pass. Unbuffered reads take whole BLOCKs into an aligned buffer; the chunk is copied out.
+const BLOCK: usize = 4096;
+
+fn open_source(path: &str) -> File {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+        options.custom_flags(FILE_FLAG_NO_BUFFERING);
+    }
+    options.open(path).unwrap_or_else(|_| panic!("can't open {path}"))
+}
+
+// A BLOCK-aligned buffer for one chunk's blocks.
+struct Blocks {
+    buf: Vec<u8>,
+    at: usize, // its first aligned byte
+}
+
+impl Blocks {
+    fn new(bytes: usize) -> Self {
+        let buf = vec![0u8; bytes + 3 * BLOCK];
+        let at = buf.as_ptr().align_offset(BLOCK);
+        Self { buf, at }
+    }
+
+    // `out.len()` bytes of `file` from `offset`, read as the whole blocks around them.
+    fn read(&mut self, file: &mut File, offset: u64, out: &mut [u8], path: &str) {
+        let first = offset / BLOCK as u64 * BLOCK as u64;
+        let skip = (offset - first) as usize;
+        let need = skip + out.len();
+        let span = &mut self.buf[self.at..self.at + need.div_ceil(BLOCK) * BLOCK];
+        file.seek(SeekFrom::Start(first)).expect("stream: seek");
+        let mut got = 0;
+        while got < need {
+            // Whole blocks; at the file's end the read stops short.
+            let n = file.read(&mut span[got..]).unwrap_or_else(|e| panic!("stream: reading {path}: {e}"));
+            assert!(n > 0, "stream: {path} ends before byte {}", offset as usize + out.len());
+            got += n;
+        }
+        out.copy_from_slice(&span[skip..need]);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Source {
     pub path: String,
@@ -157,8 +205,8 @@ impl StreamLoader {
     // The producer: fills a buffer from the pass order, shuffles it, hands it over; ends when the consumer is gone.
     fn produce(&self, empty: mpsc::Receiver<Vec<ChessBoard>>, full: mpsc::SyncSender<(Vec<ChessBoard>, usize)>) {
         let mut rng = Rng(self.seed);
-        let mut files: Vec<File> =
-            self.sources.iter().map(|s| File::open(&s.path).unwrap_or_else(|_| panic!("can't open {}", s.path))).collect();
+        let mut files: Vec<File> = self.sources.iter().map(|s| open_source(&s.path)).collect();
+        let mut blocks = Blocks::new(self.chunk * RECORD);
         let mut order: Vec<(u32, u32)> = Vec::new();
         let mut next = 0;
         let mut pass = 0u64;
@@ -183,12 +231,10 @@ impl StreamLoader {
                     break; // the chunk opens the next buffer
                 }
                 next += 1;
-                let file = &mut files[s as usize];
-                file.seek(SeekFrom::Start(start * RECORD as u64)).expect("stream: seek");
                 // SAFETY: ChessBoard is repr(C) plain data, valid for any bytes (bullet loads it the same way).
                 let bytes =
                     unsafe { std::slice::from_raw_parts_mut(buf[len..len + n].as_mut_ptr().cast::<u8>(), n * RECORD) };
-                file.read_exact(bytes).unwrap_or_else(|e| panic!("stream: reading {}: {e}", source.path));
+                blocks.read(&mut files[s as usize], start * RECORD as u64, bytes, &source.path);
                 len += n;
             }
             shuffle(&mut buf[..len], &mut rng);

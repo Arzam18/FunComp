@@ -211,8 +211,15 @@ inline int nmp_reduction(const Context& c) {
 
 // Quiet moves from this move index on are skipped.
 inline int lmp_threshold(const Context& c) {
-    const int hand = (params::lmp_base + params::lmp_mult * c.depth * c.depth) / 100 *
-                     (c.improving ? 100 : params::lmp_not_improving_pct) / 100;
+    int hand = (params::lmp_base + params::lmp_mult * c.depth * c.depth) / 100 *
+               (c.improving ? 100 : params::lmp_not_improving_pct) / 100;
+    // More moves on the PV and its former lines (params.h); at 100 the
+    // tests fold away in a frozen build.
+    if (c.node == NodeType::PV) {
+        if (params::lmp_pv_pct != 100) hand = hand * params::lmp_pv_pct / 100;
+    } else if (c.tt_pv) {
+        if (params::lmp_tt_pv_pct != 100) hand = hand * params::lmp_tt_pv_pct / 100;
+    }
     const int w = std::max(hand * params::guide_margin_pct / 100, 1);
     return detail::guided(LMP, c, hand, hand - w, hand + w);
 }

@@ -277,6 +277,24 @@ pub fn renormal_prefix(opt: &mut Optimiser<ExecutionContext, AdamWOptimiser>, id
     load_values(opt, &[(id.to_string(), v)], &format!("{out_dir}/start-{id}.bin"));
 }
 
+/// The weights `ids` from a checkpoint as they are, each the size the network has for it (the material network of a
+/// --material-only run, for --material-from; tools/trainer/src/material.rs).
+pub fn load_named(opt: &mut Optimiser<ExecutionContext, AdamWOptimiser>, checkpoint: &str, ids: &[&str], out_dir: &str) {
+    let base = read_base(checkpoint);
+    let values: Vec<(String, Vec<f32>)> = {
+        let w = opt.cpu_weights().unwrap_or_else(|e| panic!("{checkpoint}: {e:?}"));
+        ids.iter()
+            .map(|id| {
+                let v = base.get(*id).unwrap_or_else(|| panic!("{checkpoint}: no weight {id}"));
+                assert_eq!(v.len(), w.get(id).values.size(), "{checkpoint}: {id} is another size than this network's");
+                (id.to_string(), v.clone())
+            })
+            .collect()
+    };
+    load_values(opt, &values, &format!("{out_dir}/loaded-{}.bin", ids.join("-")));
+    println!("{}: from {checkpoint}", ids.join(" "));
+}
+
 pub fn load(opt: &mut Optimiser<ExecutionContext, AdamWOptimiser>, checkpoint: &str, plan: &Plan, out_dir: &str) {
     let target: Vec<(String, usize, usize)> = {
         let w = opt.cpu_weights().unwrap_or_else(|e| panic!("warm start: {e:?}"));

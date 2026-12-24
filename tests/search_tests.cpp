@@ -42,9 +42,13 @@ namespace {
 int failures = 0;
 
 void check(bool ok, const std::string& what) {
+    // FUNCOMP_TEST_VERBOSE (any value): every check passed is named too (the counts some carry in their names).
+    static const bool verbose = std::getenv("FUNCOMP_TEST_VERBOSE") != nullptr;
     if (!ok) {
         std::cerr << "FAIL: " << what << '\n';
         ++failures;
+    } else if (verbose) {
+        std::cerr << "ok: " << what << '\n';
     }
 }
 
@@ -85,6 +89,63 @@ void see_agrees(const char* name, const char* fen, const char* uci) {
     for (int t = -1200; t <= 1200 && agrees; t += 50)
         agrees = see_at_least(pos, m, t) == (see_value(pos, m) >= t);
     check(agrees, std::string(name) + ": see_at_least agrees with see_value");
+}
+
+// see_at_least against see_value over walked positions: every generated
+// capture, promotion and quiet move, at thresholds around its value and
+// across the range.
+void see_walk(Position& pos, int depth, long long& calls, long long& mismatches) {
+    MoveList moves;
+    int n = 0;
+    generate_captures(pos, moves, n);
+    MoveList quiets;
+    int nq = 0;
+    generate_quiets(pos, quiets, nq);
+    for (int i = 0; i < nq && n < 256; ++i) moves[static_cast<std::size_t>(n++)] = quiets[static_cast<std::size_t>(i)];
+    for (int i = 0; i < n; ++i) {
+        const Move m = moves[static_cast<std::size_t>(i)];
+        const int v = see_value(pos, m);
+        for (int t : {v - 1, v, v + 1}) {
+            ++calls;
+            mismatches += see_at_least(pos, m, t) != (v >= t);
+        }
+        for (int t = -1300; t <= 1300; t += 25) {
+            ++calls;
+            mismatches += see_at_least(pos, m, t) != (v >= t);
+        }
+    }
+    if (depth == 0) return;
+    MoveList legal;
+    int count = 0;
+    generate_legal(pos, legal, count);
+    for (int i = 0; i < count; ++i) {
+        StateInfo st;
+        const Move m = legal[static_cast<std::size_t>(i)];
+        pos.make_move(m, st);
+        see_walk(pos, depth - 1, calls, mismatches);
+        pos.unmake_move(m, st);
+    }
+}
+
+void test_see_walk() {
+    const char* fens[] = {
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "r2k3r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R2K3R w - - 2 1",
+        "2r2rk1/pp1bqpp1/2nppn1p/8/2PNP3/2N1B3/PP2BPPP/R2Q1RK1 w - - 0 1",
+        "3R2k1/4P3/8/3r4/8/8/8/4K3 b - - 0 1",
+        "1n5r/P7/4k3/8/8/8/8/1Q2K3 w - - 0 1",
+        "r1bq1rk1/pp2bppp/2n1pn2/3p4/2PP4/2N1PN2/PP2BPPP/R2QKB1R w KQ - 0 1",
+        "4k3/1P1P1P2/8/2r1n1q1/8/8/1p1p1p2/4K3 w - - 0 1",
+    };
+    long long calls = 0, mismatches = 0;
+    for (const char* fen : fens) {
+        Position pos;
+        pos.set_fen(fen);
+        see_walk(pos, 2, calls, mismatches);
+    }
+    check(mismatches == 0 && calls > 1'000'000,
+          "see_at_least agrees with see_value over walked positions (" + std::to_string(calls) +
+              " calls, " + std::to_string(mismatches) + " mismatches)");
 }
 
 void test_see() {
@@ -134,6 +195,7 @@ void test_see() {
                "3R2k1/4P3/8/3r4/8/8/8/4K3 b - - 0 1", "d5d8");
     params::see_piece_value[2] = B;
     params::see_piece_value[4] = Q;
+    test_see_walk();
 }
 
 // The mop-up term in `fen` is worth exactly `value` to the side to move.
@@ -369,13 +431,24 @@ std::vector<std::string> printed_pv(Searcher& s, const char* fen,
 // The PV stops where the game would be drawn, even when the hash table
 // holds moves from there on (from an earlier search, as in a game).
 void test_pv_stops_at_draws() {
-    // Perpetual check, the cycle already played once: the line ends at the
-    // first repetition, not at the third.
+    // Perpetual check. A position of the game before the root is a draw at
+    // its third occurrence (params::rep_game_third, test 314), the root or a
+    // position after it at its first repetition. One move played: the line
+    // passes the start's second occurrence and ends at the root's repetition.
     const char* perpetual = "4Q1k1/6p1/8/8/8/2rr4/1q3PPP/6K1 b - - 0 1";
     Searcher s(16);
-    printed_pv(s, perpetual, {"g8h7"}, 10);
-    const auto rep = printed_pv(s, perpetual, {"g8h7", "e8h5", "h7g8", "h5e8", "g8h7"}, 10);
-    check(rep == std::vector<std::string>{"e8h5"}, "pv: stops at a repetition");
+    const auto once = printed_pv(s, perpetual, {"g8h7"}, 10);
+    check(once == std::vector<std::string>{"e8h5", "h7g8", "h5e8", "g8h7"}, "pv: stops at the root's repetition");
+    // The cycle played once already: the start's third occurrence ends it.
+    const std::vector<std::string> cycle{"g8h7", "e8h5", "h7g8", "h5e8", "g8h7"};
+    const auto rep = printed_pv(s, perpetual, cycle, 10);
+    check(rep == std::vector<std::string>{"e8h5", "h7g8", "h5e8"}, "pv: stops at a game position's third occurrence");
+    // With the rule off, a game position's second occurrence is a draw.
+    const int third = params::rep_game_third;
+    params::rep_game_third = 0;
+    const auto second = printed_pv(s, perpetual, cycle, 10);
+    params::rep_game_third = third;
+    check(second == std::vector<std::string>{"e8h5"}, "pv: stops at a repetition (RepGameThird 0)");
 
     // Four plies from the fifty-move rule: at most four moves.
     Searcher t(16);
@@ -570,7 +643,9 @@ void test_thread_pool() {
 }
 
 // Pondering: a "go ponder" search ignores its clock until the ponderhit,
-// then keeps to it, counted from the ponderhit; a stop ends it too.
+// then keeps to it, counted from the search's start (the time pondered is
+// the move's own: here past the limit already, so the move comes at once);
+// a stop ends it too.
 void test_ponder() {
     using namespace std::chrono;
     Position pos;
@@ -896,6 +971,77 @@ void test_features() {
     check(g[7] == 900, "features: their queen threatened");
     check(g[8] == 900, "features: queen capture available");
     check(g[11] == 1, "features: passed pawn");
+}
+
+// Family R's change recorder (sqfeat::relation_changes()), without a network: along random games, with castling,
+// en passant and promotions taken whenever a coin says so, the relations a move's record takes out of the board's
+// list and those it puts in give the next position's list exactly (none missing, none twice), for threats, support
+// and both.
+void test_relation_changes() {
+    std::uint64_t r = 11;
+    int castles = 0, en_passants = 0, promotions = 0, captures = 0, most = 0;
+    std::uint64_t moves_made = 0;
+    bool exact = true, held = true;
+    const unsigned bits[3] = {sqfeat::RelThreats, sqfeat::RelSupport, sqfeat::RelThreats | sqfeat::RelSupport};
+    for (const char* start : {"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+                              "r3k2r/pPppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+                              "rnbqkbnr/ppp1pppp/8/8/3pP3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 2",
+                              "4k3/1P4p1/8/3q4/8/8/1p4P1/4K3 w - - 0 1",
+                              "r2q1rk1/1b1nbppp/p2ppn2/1p6/3NPP2/1BN1B3/PPPQ2PP/2KR3R w - - 0 12"}) {
+        for (int game = 0; game < 30 && exact; ++game) {
+            Position pos;
+            pos.set_fen(start);
+            std::vector<StateInfo> st(200);
+            for (std::size_t ply = 0; ply < st.size() && exact; ++ply) {
+                MoveList moves;
+                int count = 0;
+                generate_legal(pos, moves, count);
+                if (count == 0) break;
+                r = r * 6364136223846793005ULL + 1442695040888963407ULL;
+                Move m = moves[static_cast<std::size_t>((r >> 33) % static_cast<std::uint64_t>(count))];
+                const auto special = [&](Move x) {
+                    const bool king = type_of(pos.piece_at(x.from())) == 5;
+                    return x.is_en_passant() || x.promotion() != PieceType::None || (king && std::abs(x.to() - x.from()) == 2);
+                };
+                if ((r >> 20) & 1)
+                    for (int k = 0; k < count; ++k)
+                        if (special(moves[static_cast<std::size_t>(k)])) m = moves[static_cast<std::size_t>(k)];
+                castles += type_of(pos.piece_at(m.from())) == 5 && std::abs(m.to() - m.from()) == 2;
+                en_passants += m.is_en_passant();
+                promotions += m.promotion() != PieceType::None;
+                captures += pos.piece_at(m.to()) != NO_PIECE;
+                sqfeat::RelationPairs before[3];
+                for (int k = 0; k < 3; ++k) sqfeat::relation_pairs(pos, bits[k], before[k]);
+                pos.make_move(m, st[ply]);
+                ++moves_made;
+                for (int k = 0; k < 3 && exact; ++k) {
+                    sqfeat::RelationDelta d;
+                    sqfeat::relation_changes(pos, st[ply].changes, bits[k], d);
+                    sqfeat::RelationPairs after;
+                    sqfeat::relation_pairs(pos, bits[k], after);
+                    held = held && !d.overflow;
+                    most = std::max(most, std::max(d.n_out, d.n_in));
+                    std::vector<std::uint32_t> list(before[k].v.begin(), before[k].v.begin() + before[k].n);
+                    for (int i = 0; i < d.n_out && exact; ++i) {
+                        const auto it = std::find(list.begin(), list.end(), d.out[static_cast<std::size_t>(i)]);
+                        exact = it != list.end();  // only a relation that was there leaves
+                        if (exact) list.erase(it);
+                    }
+                    for (int i = 0; i < d.n_in && exact; ++i) {
+                        exact = std::find(list.begin(), list.end(), d.in[static_cast<std::size_t>(i)]) == list.end();  // and none comes twice
+                        list.push_back(d.in[static_cast<std::size_t>(i)]);
+                    }
+                    std::sort(list.begin(), list.end());
+                    exact = exact && list == std::vector<std::uint32_t>(after.v.begin(), after.v.begin() + after.n);
+                }
+            }
+        }
+    }
+    check(exact, "family R: a move's recorded changes give the next position's relations (" + std::to_string(moves_made) + " moves)");
+    check(held && most <= sqfeat::RELATION_DELTA_MAX, "family R: no move's changes pass the recorder's lists (most " + std::to_string(most) + ")");
+    check(castles > 20 && en_passants > 5 && promotions > 20 && captures > 100,
+          "family R: the recorder's games castle, take en passant, promote and capture (" + std::to_string(castles) + ", " +
+              std::to_string(en_passants) + ", " + std::to_string(promotions) + ", " + std::to_string(captures) + ")");
 }
 
 // Syzygy tablebases. Without tables (an empty path) nothing is probed; with
@@ -1400,6 +1546,80 @@ void test_datagen() {
             const std::uint64_t na = data_text("datagen_test_d.bin", ta, to, log);
             const std::uint64_t nr = data_text("datagen_test_r.bin", tr, to, log);
             check(na > 0 && na == nr && ta.str() == tr.str(), "rescore: datatext reads version 2 as version 1");
+            {
+                // Kept-only: the records the export keeps (a cap of 3 a game) are searched, the rest written
+                // unsearched; the export of the output takes some of the same positions and no unsearched one;
+                // a plain rescore of it searches the same records again.
+                TextOptions keep;
+                keep.cap = 3;
+                std::ostringstream tk;
+                const std::uint64_t nk = data_text("datagen_test_d.bin", tk, keep, log);
+                RescoreOptions ko = ro;
+                ko.out = "datagen_test_k.bin";
+                ko.kept_only = true;
+                ko.keep = keep;
+                std::remove("datagen_test_k.bin");
+                rescore_data(ko, log);
+                RescoreOptions again = ro;
+                again.in = "datagen_test_k.bin";
+                again.out = "datagen_test_k2.bin";
+                std::remove("datagen_test_k2.bin");
+                rescore_data(again, log);
+                auto searched = [&](const char* path) {
+                    std::ifstream f(path, std::ios::binary);
+                    std::vector<char> mask;
+                    bool clean = true;
+                    for (DataGame g; read_game(f, g);)
+                        for (const DataRecord& r : g.records) {
+                            mask.push_back(!unsearched(r));
+                            if (unsearched(r)) clean = clean && r.best == 0 && r.depth == 0 && r.nodes == 0;
+                        }
+                    return std::make_pair(mask, clean);
+                };
+                const auto [mk, clean] = searched("datagen_test_k.bin");
+                const auto mk2 = searched("datagen_test_k2.bin").first;
+                std::uint64_t n_searched = 0;
+                for (const char m : mk) n_searched += m;
+                std::ostringstream tko;
+                const std::uint64_t nko = data_text("datagen_test_k.bin", tko, keep, log);
+                std::set<std::string> fens;
+                std::istringstream lines(tk.str());
+                for (std::string l; std::getline(lines, l);) fens.insert(l.substr(0, l.find(" | ")));
+                bool subset = true;
+                std::istringstream klines(tko.str());
+                for (std::string l; std::getline(klines, l);)
+                    subset = subset && fens.count(l.substr(0, l.find(" | "))) &&
+                             l.find("32768") == std::string::npos;
+                check(nk > 0 && nk < na && n_searched == nk && clean,
+                      "rescore: kept-only searches exactly what the export keeps");
+                check(nko > 0 && nko <= nk && subset, "rescore: a kept-only output exports only searched positions");
+                check(mk2 == mk, "rescore: a kept-only output rescored searches the same records");
+                // Resume: two games, a block cut short after them (a stop), then the rest: the same bytes as one
+                // run; without resume an output that exists is refused.
+                RescoreOptions rs = ko;
+                rs.out = "datagen_test_k3.bin";
+                rs.games = 2;
+                std::remove("datagen_test_k3.bin");
+                std::remove("datagen_test_k3.bin.params");
+                rescore_data(rs, log);
+                {
+                    std::ofstream cut("datagen_test_k3.bin", std::ios::binary | std::ios::app);
+                    const std::string whole = bytes("datagen_test_k.bin");
+                    cut.write(whole.data(), 40);  // a block's first bytes, cut short
+                }
+                rs.games = 0;
+                const bool refused = rescore_data(rs, log) == 0;
+                rs.resume = true;
+                const std::uint64_t all = rescore_data(rs, log);
+                check(refused && all == 6 && bytes("datagen_test_k3.bin") == bytes("datagen_test_k.bin"),
+                      "rescore: resume goes on after the last complete game, the same bytes as one run");
+                std::remove("datagen_test_k3.bin");
+                std::remove("datagen_test_k3.bin.params");
+                std::remove("datagen_test_k.bin");
+                std::remove("datagen_test_k.bin.params");
+                std::remove("datagen_test_k2.bin");
+                std::remove("datagen_test_k2.bin.params");
+            }
             std::remove("datagen_test_r.bin");
             std::remove("datagen_test_r.bin.params");
             std::remove("datagen_test_d.bin");
@@ -1946,10 +2166,17 @@ void test_datagen() {
 
         // The export: each backward score set to the forward one + 7 and its
         // best move to the forward one's, label=back writes the same positions
-        // with every score 7 more for the side to move.
+        // with every score 7 more for the side to move. A game the ply cap
+        // ended (no result) is given a draw: the export leaves out games with
+        // no result, and whether these short games finish depends on the
+        // search's values (3.2's play tune: all six at the cap).
         {
             std::ofstream out("datagen_test_back_c.bin", std::ios::binary);
             for (DataGame g : back) {
+                if (g.result == DataResult::None) {
+                    g.result = DataResult::Draw;
+                    g.end = DataEnd::AdjDraw;
+                }
                 for (DataRecord& r : g.records)
                     if (r.back_depth) {
                         r.back_score = static_cast<std::int16_t>(r.score + 7);
@@ -2330,6 +2557,64 @@ void test_pawn_features() {
         symmetric = symmetric && mirrored == active(flip_fen(f));
     }
     check(symmetric, "pawn features: colour-symmetric");
+
+    // The set-wise predicates (11-08) against the pawn-by-pawn form they replaced, kept here as the reference, on
+    // random structures: any number of pawns a side on ranks 2 to 7, either side's squares disjoint.
+    const auto reference = [](Bitboard white_pawns, Bitboard black_pawns, std::uint16_t* out) {
+        const auto file_bb = [](int f) { return FILE_A_BB << f; };
+        const auto adjacent = [&](int f) { return (f > 0 ? file_bb(f - 1) : 0) | (f < 7 ? file_bb(f + 1) : 0); };
+        const auto ahead = [](Color c, int sq) {
+            const int r = rank_of(sq);
+            if (c == Color::White) return r == 7 ? Bitboard{0} : ~Bitboard{0} << (8 * (r + 1));
+            return r == 0 ? Bitboard{0} : (Bitboard{1} << (8 * r)) - 1;
+        };
+        const auto behind = [&](Color c, int sq) { return ahead(opposite(c), sq); };
+        const auto sentry = [&](Bitboard own, Bitboard opp, Color c, int s) {
+            const Color o = opposite(c);
+            for (Bitboard b = opp & adjacent(file_of(s)); b; b &= b - 1) {
+                const int q = std::countr_zero(b);
+                const Bitboard path = (file_bb(file_of(q)) | adjacent(file_of(q))) & ahead(o, q);
+                if ((path & bit(s)) && !(own & path & ~bit(s))) return true;
+            }
+            return false;
+        };
+        int n = 0;
+        for (int ci = 0; ci < 2; ++ci) {
+            const Color c = static_cast<Color>(ci), o = opposite(c);
+            const Bitboard own = ci == 0 ? white_pawns : black_pawns, opp = ci == 0 ? black_pawns : white_pawns;
+            const Bitboard opp_attacks = pawn_attack_set(o, opp);
+            for (Bitboard b = own; b; b &= b - 1) {
+                const int s = std::countr_zero(b), f = file_of(s);
+                const Bitboard here = bit(s), stop = pawn_push_set(c, here), up = ahead(c, s), beside = RANK_BB[rank_of(s)];
+                const bool passed = !(opp & (file_bb(f) | adjacent(f)) & up);
+                const int defenders = std::popcount(pawn_attacks(o, s) & own);
+                const Bitboard helpers = own & adjacent(f) & (beside | behind(c, s));
+                const bool active[pawnfeat::COUNT] = {
+                    !(own & adjacent(f)), (own & file_bb(f) & ~here) != 0, !helpers && (stop & opp_attacks) != 0, passed,
+                    !passed && !(opp & file_bb(f) & up) && std::popcount(helpers) >= std::popcount(opp & adjacent(f) & up),
+                    defenders >= 1, defenders >= 2, (own & adjacent(f) & beside) != 0, (stop & opp) != 0,
+                    (pawn_attacks(c, s) & opp) != 0, sentry(own, opp, c, s)};
+                for (int p = 0; p < pawnfeat::COUNT; ++p)
+                    if (active[p]) out[n++] = static_cast<std::uint16_t>((p * 2 + ci) * 64 + s);
+            }
+        }
+        std::sort(out, out + n);
+        return n;
+    };
+    std::uint64_t r = 11;
+    const auto next = [&] { r = r * 6364136223846793005ULL + 1442695040888963407ULL; return r >> 11; };
+    bool same = true;
+    for (int i = 0; i < 200000 && same; ++i) {
+        const Bitboard inner = 0x00FFFFFFFFFFFF00ULL;
+        Bitboard w = next() & next() & inner, b = next() & next() & inner & ~w;
+        if (i % 3 == 0) w &= next(), b &= next();  // sparser structures too
+        while (std::popcount(w) > 8) w &= w - 1;  // at most 8 a side (the outputs' room)
+        while (std::popcount(b) > 8) b &= b - 1;
+        std::uint16_t x[pawnfeat::MAX_ACTIVE], y[pawnfeat::MAX_ACTIVE];
+        const int nx = pawnfeat::features(w, b, x), ny = reference(w, b, y);
+        same = nx == ny && std::equal(x, x + nx, y);
+    }
+    check(same, "pawn features: the set-wise predicates equal the pawn-by-pawn form on 200,000 random structures");
 }
 
 void test_guide() {
@@ -2379,7 +2664,8 @@ void test_guide() {
 // `header`, our header in front, else bullet's bare format (kb = ob = 1).
 void write_test_net(const char* file, int hidden, int kb, bool mirrored, int ob,
                     const std::array<std::uint8_t, 64>& layout, bool header, bool pawns = false,
-                    int layer1 = 0, int layer2 = 0, unsigned families = 0) {
+                    int layer1 = 0, int layer2 = 0, unsigned families = 0, int empty = 0, int pslice = 0,
+                    unsigned features2 = 0) {  // header version 7's second feature word (piece states, families R and A)
     std::uint64_t x = 12345;
     auto next = [&] {
         x = x * 6364136223846793005ULL + 1442695040888963407ULL;
@@ -2398,7 +2684,7 @@ void write_test_net(const char* file, int hidden, int kb, bool mirrored, int ob,
     };
     if (header) {
         bytes += "FCNN";
-        put16(layer1 ? 3 : pawns || families ? 2 : 1);
+        put16(features2 ? 7 : empty || pslice ? 6 : layer1 ? 3 : pawns || families ? 2 : 1);
         put16(hidden);
         bytes += static_cast<char>(kb);
         bytes += static_cast<char>(mirrored ? 1 : 0);
@@ -2414,9 +2700,19 @@ void write_test_net(const char* file, int hidden, int kb, bool mirrored, int ob,
             put16(layer1);
             put16(layer2);
         }
+        if (empty || pslice || features2) {  // version 6 with family E's slice or the pawn slice: no side networks, no line slice, their widths, zeros to 128
+            for (int i = 0; i < 5; ++i) put16(0);
+            put16(empty);
+            if (pslice) put16(pslice);
+            if (features2) {  // version 7: the second feature word at 98-101
+                bytes.resize(98, '\0');
+                for (int k = 0; k < 4; ++k) bytes += static_cast<char>(features2 >> (8 * k) & 0xFF);
+            }
+            bytes.resize(128, '\0');
+        }
     }
     const std::size_t start = bytes.size();
-    for (int i = 0; i < (nnue::INPUTS * kb + (pawns ? pawnfeat::FEATURES : 0) + pairfeat::block_size(families & pairfeat::ALL) + sqfeat::block_size(families & sqfeat::ALL) + (families & nnue::PAWN_SPANS_BIT ? pawnfeat::SPAN_FEATURES : 0) + (families & sqfeat::Passers ? pawnfeat::PASSER_FEATURES : 0)) * hidden; ++i) put16(next());
+    for (int i = 0; i < (nnue::INPUTS * kb + (pawns ? pawnfeat::FEATURES : 0) + pairfeat::block_size(families & pairfeat::ALL) + sqfeat::block_size(families & sqfeat::ALL) + (families & nnue::PAWN_SPANS_BIT ? pawnfeat::SPAN_FEATURES : 0) + (families & sqfeat::Passers ? pawnfeat::PASSER_FEATURES : 0) + (families & nnue::MATERIAL_INPUTS_BIT ? nnue::MATERIAL_COUNT_INPUTS : 0) + (features2 & nnue::PIECE_STATES_BIT2 ? sqfeat::PIECE_STATE_FEATURES : 0) + sqfeat::relation_size(features2 & sqfeat::RELATION_BITS) + sqfeat::attack_size(features2 & sqfeat::ATTACK_BITS)) * hidden; ++i) put16(next());
     for (int i = 0; i < hidden; ++i) put16(next() + 60);
     if (layer1) {
         const auto f = [&] { return static_cast<float>(next()) / 50.0f; };
@@ -2426,12 +2722,29 @@ void write_test_net(const char* file, int hidden, int kb, bool mirrored, int ob,
         for (int i = 0; i < ob * layer2; ++i) put_float(f() / 2);
         for (int i = 0; i < ob * layer2; ++i) put_float(f());
         for (int i = 0; i < ob; ++i) put_float(f());
+        for (int i = 0; i < sqfeat::EMPTY_CONTROL_FEATURES * empty; ++i) put_float(f() / 4);  // family E's columns
+        for (int i = 0; i < pawnfeat::FEATURES * pslice; ++i) put_float(f() / 4);  // the pawn slice's columns
     } else {
         for (int i = 0; i < 2 * hidden * ob; ++i) put16(next());
         for (int i = 0; i < ob; ++i) put16(next() * 10);
     }
     while ((bytes.size() - start) % 64) bytes += '\0';
     std::ofstream(file, std::ios::binary) << bytes;
+}
+
+// A headed test network rewritten in header version 6 (tools/nnue/pad.py's
+// rewrite): its fields where version 5 has them (zero where it has none),
+// zeros to 128 bytes, then its weights as they were.
+void pad_test_net(const char* from, const char* to) {
+    std::ifstream in(from, std::ios::binary);
+    const std::string b((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const int version = static_cast<unsigned char>(b[4]) | static_cast<unsigned char>(b[5]) << 8;
+    const std::size_t start = version == 5 ? 92 : version == 3 ? 84 : version == 2 ? 80 : 76;
+    std::string head = b.substr(0, start);
+    head[4] = 6;
+    head[5] = 0;
+    head.resize(128, '\0');
+    std::ofstream(to, std::ios::binary) << head << b.substr(start);
 }
 
 // A FEN mirrored left-right (only for positions without castling rights).
@@ -2482,7 +2795,7 @@ void check_net(const std::string& label,
         if (count == 0) break;
         r = r * 6364136223846793005ULL + 1;
         pos.make_move(moves[static_cast<std::size_t>((r >> 33) % static_cast<std::uint64_t>(count))], st[ply]);
-        e.push(st[ply].changes);
+        e.push(st[ply].changes, pos);
         // Evaluate only every third ply, so stale views travel down the stack.
         if (ply % 3 == 0) same = e.evaluate(pos) == nnue::evaluate(pos) && e.evaluate(pos) == evaluate(pos);
     }
@@ -2504,7 +2817,7 @@ void check_net(const std::string& label,
             r = r * 6364136223846793005ULL + 1;
             const Move m = moves[static_cast<std::size_t>((r >> 33) % static_cast<std::uint64_t>(count))];
             pos.make_move(m, sib[0]);
-            e.push(sib[0].changes);
+            e.push(sib[0].changes, pos);
             if ((r >> 20) & 1) walk = e.evaluate(pos) == nnue::evaluate(pos);
             MoveList replies;
             int n = 0;
@@ -2512,7 +2825,7 @@ void check_net(const std::string& label,
             if (n && walk) {
                 const Move m2 = replies[static_cast<std::size_t>((r >> 40) % static_cast<std::uint64_t>(n))];
                 pos.make_move(m2, sib[1]);
-                e.push(sib[1].changes);
+                e.push(sib[1].changes, pos);
                 walk = e.evaluate(pos) == nnue::evaluate(pos);
                 e.pop();
                 pos.unmake_move(m2, sib[1]);
@@ -2522,7 +2835,7 @@ void check_net(const std::string& label,
         }
         r = r * 6364136223846793005ULL + 1;
         pos.make_move(moves[static_cast<std::size_t>((r >> 33) % static_cast<std::uint64_t>(count))], st[ply]);
-        e.push(st[ply].changes);
+        e.push(st[ply].changes, pos);
         if (ply % 2 == 0 && walk) walk = e.evaluate(pos) == nnue::evaluate(pos);
     }
     check(walk, "nnue (" + label + "): updates across taken-back moves match a refresh");
@@ -2643,6 +2956,42 @@ void test_nnue() {
         multi_mirror = multi_mirror && nnue::evaluate(a) == nnue::evaluate(b);
     }
     check(multi_mirror, "nnue: multi-layer, left-right symmetric");
+
+    // Header version 6 (10-31: the weights on a line in a mapped file): a padded copy of a flat version 1 file and
+    // of a layered version 3 one with pawn predicates (hidden 64: the AVX2 sparse layer1), the same evaluations
+    // from a copy and shared from the file; a nonzero byte in the padding refused.
+    for (const bool layered : {false, true}) {
+        const char* padded = "nnue_test_padded.bin";
+        if (layered) write_test_net(file, 64, 7, true, 8, seven, true, true, 16, 8);
+        else write_test_net(file, hidden, 7, true, 8, seven, true);
+        const char* fens[] = {"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+                              "6k1/5ppp/8/3N4/8/8/5PPP/3R2K1 b - - 0 30",
+                              "2kr3r/ppq2ppp/2n1bn2/2b1p3/4P3/2N1BN2/PPPQBPPP/1K1R3R w - - 6 12",
+                              "8/5k2/3p4/1p1Pp2p/pP2Pp1P/P4P1K/8/8 b - - 99 50"};
+        const auto evals = [&] {
+            std::vector<int> e;
+            for (const char* fen : fens) {
+                Position p;
+                p.set_fen(fen);
+                e.push_back(nnue::evaluate(p));
+            }
+            return e;
+        };
+        bool same = nnue::load(file);
+        const std::vector<int> before = evals();
+        pad_test_net(file, padded);
+        same = same && nnue::load(padded) && nnue::king_buckets() == 7 && nnue::pawn_features() == layered &&
+               evals() == before && nnue::share() && nnue::shared() && evals() == before;
+        check(same, std::string("nnue: header version 6, the same evaluations, shared too (") + (layered ? "layered)" : "flat)"));
+        nnue::load("");  // unmapped before the file is written again
+        {
+            std::fstream f(padded, std::ios::in | std::ios::out | std::ios::binary);
+            f.seekp(100);
+            f.put('\1');
+        }
+        check(!nnue::load(padded), "nnue: header version 6 with a nonzero padding byte refused");
+        std::remove(padded);
+    }
 
     // layer1 in int8 and the later layers in SIMD against the plain float layers they replace (NnueLayerFloat,
     // 2026-10-18): at hidden 16 the plain layer1, at 64 the AVX2 one (32 values a half, in an AVX2 build);
@@ -2894,6 +3243,115 @@ void test_nnue() {
         check(!nnue::load(file), "nnue: king state and bare king state together are refused");
     }
     {
+        // The queen-presence bucket (14 blocks: the 7 king buckets, then the same while a queen is on the board,
+        // each with its own random weights): incremental updates (rechecks after a queen is taken or made) equal
+        // a refresh, from positions where queens are traded and pawns promote; colour and left-right symmetric.
+        write_test_net(file, hidden, 14, true, 8, seven, true, false, 8, 8, nnue::QUEEN_BUCKET_BIT);
+        check(nnue::load(file) && nnue::king_buckets() == 14, "nnue: a file with the queen-presence bucket loaded");
+        check_net("queen presence");
+        check_net("queen presence, promotions", "4k3/1P4p1/8/3q4/8/8/1p4P1/4K3 w - - 0 1");
+        check_net("queen presence, no queens to start", "r3k2r/pPpp1pb1/bn2pnp1/3PN3/1p2P3/2N4p/PPPBBPpP/R3K2R w KQkq - 0 1");
+        bool q_symmetric = true;
+        for (const char* fen : {"r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w - - 4 4",
+                                "6k1/5ppp/8/3N4/8/8/5PPP/3R2K1 b - - 0 30"}) {
+            Position a, b, c;
+            a.set_fen(fen);
+            b.set_fen(mirror_fen(fen));
+            c.set_fen(flip_fen(fen));
+            q_symmetric = q_symmetric && nnue::evaluate(a) == nnue::evaluate(b) && nnue::evaluate(a) == nnue::evaluate(c);
+        }
+        check(q_symmetric, "nnue: queen presence, left-right and colour symmetric");
+        // An odd block count, a layout reaching the second set, or king states with it is refused.
+        write_test_net(file, hidden, 7, true, 8, seven, true, false, 8, 8, nnue::QUEEN_BUCKET_BIT);
+        check(!nnue::load(file), "nnue: the queen bucket needs an even block count");
+        std::array<std::uint8_t, 64> high = seven;
+        high[0] = 7;
+        write_test_net(file, hidden, 14, true, 8, high, true, false, 8, 8, nnue::QUEEN_BUCKET_BIT);
+        check(!nnue::load(file), "nnue: the queen bucket's layout within the first half");
+        write_test_net(file, hidden, nnue::KING_LOCATIONS * 2, true, 8, std::array<std::uint8_t, 64>{}, true, false, 8, 8,
+                       nnue::KING_LOCATION_BIT | nnue::QUEEN_BUCKET_BIT);
+        check(!nnue::load(file), "nnue: the queen bucket with king states refused");
+    }
+    {
+        // Family E in a slice of the first layer (header version 6, bit 28), random columns: kept in the
+        // accumulators, its changed squares applied at evaluation; incremental updates equal a refresh, colour and
+        // left-right symmetric; with the queen bucket too.
+        write_test_net(file, 64, 7, true, 8, seven, true, false, 8, 8, nnue::EMPTY_SLICE_BIT, 32);
+        check(nnue::load(file) && nnue::empty_slice() == 32, "nnue: a file with family E's slice loaded");
+        check_net("family E");
+        check_net("family E, promotions", "4k3/1P4p1/8/3q4/8/8/1p4P1/4K3 w - - 0 1");
+        bool e_symmetric = true;
+        for (const char* fen : {"r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w - - 4 4",
+                                "6k1/5ppp/8/3N4/8/8/5PPP/3R2K1 b - - 0 30"}) {
+            Position a, b, c;
+            a.set_fen(fen);
+            b.set_fen(mirror_fen(fen));
+            c.set_fen(flip_fen(fen));
+            e_symmetric = e_symmetric && nnue::evaluate(a) == nnue::evaluate(b) && nnue::evaluate(a) == nnue::evaluate(c);
+        }
+        check(e_symmetric, "nnue: family E, left-right and colour symmetric");
+        write_test_net(file, 64, 14, true, 8, seven, true, false, 8, 8, nnue::EMPTY_SLICE_BIT | nnue::QUEEN_BUCKET_BIT, 32);
+        check(nnue::load(file) && nnue::empty_slice() == 32 && nnue::king_buckets() == 14,
+              "nnue: family E with the queen bucket loaded");
+        check_net("family E with the queen bucket");
+        // A width past hidden / 2 or not a multiple of 32 is refused.
+        write_test_net(file, 64, 7, true, 8, seven, true, false, 8, 8, nnue::EMPTY_SLICE_BIT, 48);
+        check(!nnue::load(file), "nnue: family E's slice a multiple of 32");
+        write_test_net(file, 32, 7, true, 8, seven, true, false, 8, 8, nnue::EMPTY_SLICE_BIT, 32);
+        check(!nnue::load(file), "nnue: family E's slice at most hidden / 2");
+        nnue::load("");
+    }
+    {
+        // The pawn predicates in a slice of the first layer (header version 6, bit 30), random columns: cached by
+        // pawn structure and added on their neurons as layer1 reads the values; incremental updates equal a
+        // refresh, colour and left-right symmetric; after family E's slice too. Refused with the full-width
+        // predicates, or at a width that is no multiple of 32 or past hidden / 2.
+        write_test_net(file, 64, 7, true, 8, seven, true, false, 8, 8, nnue::PAWN_SLICE_BIT, 0, 32);
+        check(nnue::load(file) && nnue::pawn_slice() == 32, "nnue: a file with the pawn slice loaded");
+        check_net("pawn slice");
+        check_net("pawn slice, promotions", "4k3/1P4p1/8/3q4/8/8/1p4P1/4K3 w - - 0 1");
+        bool p_symmetric = true;
+        for (const char* fen : {"r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w - - 4 4",
+                                "6k1/5ppp/8/3N4/8/8/5PPP/3R2K1 b - - 0 30"}) {
+            Position a, b, c;
+            a.set_fen(fen);
+            b.set_fen(mirror_fen(fen));
+            c.set_fen(flip_fen(fen));
+            p_symmetric = p_symmetric && nnue::evaluate(a) == nnue::evaluate(b) && nnue::evaluate(a) == nnue::evaluate(c);
+        }
+        check(p_symmetric, "nnue: the pawn slice, left-right and colour symmetric");
+        write_test_net(file, 128, 7, true, 8, seven, true, false, 8, 8, nnue::PAWN_SLICE_BIT | nnue::EMPTY_SLICE_BIT, 32, 32);
+        check(nnue::load(file) && nnue::pawn_slice() == 32 && nnue::empty_slice() == 32,
+              "nnue: the pawn slice after family E's loaded");
+        check_net("pawn slice after family E");
+        write_test_net(file, 64, 7, true, 8, seven, true, true, 8, 8, nnue::PAWN_SLICE_BIT, 0, 32);
+        check(!nnue::load(file), "nnue: the pawn slice not with the full-width predicates");
+        write_test_net(file, 64, 7, true, 8, seven, true, false, 8, 8, nnue::PAWN_SLICE_BIT, 0, 48);
+        check(!nnue::load(file), "nnue: the pawn slice a multiple of 32");
+        write_test_net(file, 32, 7, true, 8, seven, true, false, 8, 8, nnue::PAWN_SLICE_BIT, 0, 32);
+        check(!nnue::load(file), "nnue: the pawn slice at most hidden / 2");
+        nnue::load("");
+    }
+    {
+        // Material counts as first-layer inputs (bit 29), random columns: kept in the accumulators, the counts
+        // that changed swapped at evaluation (captures, promotions, the opposite-bishops flag coming and going);
+        // incremental updates equal a refresh, colour symmetric; flat and layered, after family L's block too.
+        const char* opposite = "r3k2r/1b3pp1/2n5/3p4/3P4/2N5/1B3PP1/R3K2R w KQkq - 0 1";
+        write_test_net(file, 64, 7, true, 8, seven, true, false, 8, 8, nnue::MATERIAL_INPUTS_BIT);
+        check(nnue::load(file), "nnue: a layered file with material counts as inputs loaded");
+        check_net("material inputs");
+        check_net("material inputs, promotions", "4k3/1P4p1/8/3q4/8/8/1p4P1/4K3 w - - 0 1");
+        check_net("material inputs, opposite bishops", opposite);
+        write_test_net(file, 64, 7, true, 8, seven, true, false, 8, 8, nnue::MATERIAL_INPUTS_BIT | sqfeat::Threatened);
+        check(nnue::load(file), "nnue: material counts as inputs after family L loaded");
+        check_net("material inputs after family L");
+        write_test_net(file, hidden, 7, true, 8, seven, true, false, 0, 0, nnue::MATERIAL_INPUTS_BIT);
+        check(nnue::load(file), "nnue: a flat file with material counts as inputs loaded");
+        check_net("material inputs, flat");
+        check_net("material inputs, flat, opposite bishops", opposite);
+        nnue::load("");
+    }
+    {
         // Output buckets by endgame type (8 material + 3): the type's bucket
         // where one applies, the material bucket elsewhere; with king-state
         // outputs too, 8 x 3 + 3.
@@ -3033,6 +3491,297 @@ void test_nnue() {
     write_test_net(file, hidden, 7, true, 8, bad_layout, true);
     check(!nnue::load(file), "nnue: a layout naming a missing bucket is refused");
 
+    {
+        // Family R (header version 7's second feature word): threats, support, both, the target-centred form, and
+        // with the extras. A view's values follow the moves by the change recorder (params::relation_recorder: a
+        // move's relation changes found from the move, in its pass) or, without it, by the walk over the boards'
+        // lists at each evaluation; with the extras by the input lists. Either way incremental updates equal a
+        // refresh, along games with captures, castling, promotions and taken-back moves.
+        // The pawn contacts (bit 8, relr-pawns) in known positions, from either view (flip 0): a white king on e4
+        // against a black pawn on d5 (d5 is 35 from White's side, 27 from Black's), undefended (cells 169 and 170),
+        // held by a knight on b6 (168 only), defended by a pawn on c6 (nothing).
+        {
+            const unsigned tscp = sqfeat::RelThreats | sqfeat::RelSupport | sqfeat::RelCentred | sqfeat::RelPawns;
+            const auto pawn_block = [&](const char* fen, Color view) {
+                Position p;
+                p.set_fen(fen);
+                std::uint32_t in[sqfeat::RELATION_MAX];
+                const int n = sqfeat::relations(p, tscp, view, 0, in);
+                const auto pk = static_cast<std::uint32_t>(2 * sqfeat::REL_CENTRED);
+                std::set<std::uint32_t> got;
+                for (int i = 0; i < n; ++i)
+                    if (in[i] >= pk) got.insert(in[i] - pk);
+                return got;
+            };
+            const std::uint32_t lp = sqfeat::REL_PAWN_KING;
+            const char* lone = "7k/8/8/3p4/4K3/8/P7/8 w - - 0 1";
+            const char* held = "7k/8/1n6/3p4/4K3/8/P7/8 w - - 0 1";
+            const char* chained = "7k/8/2p5/3p4/4K3/8/P7/8 w - - 0 1";
+            check(pawn_block(lone, Color::White) == std::set<std::uint32_t>{(48 + 27) * 2 + 1, lp + 48 + 27} &&
+                      pawn_block(lone, Color::Black) == std::set<std::uint32_t>{19 * 2 + 1, lp + 19} &&
+                      pawn_block(held, Color::White) == std::set<std::uint32_t>{(48 + 27) * 2} &&
+                      pawn_block(held, Color::Black) == std::set<std::uint32_t>{19 * 2} && pawn_block(chained, Color::White).empty() &&
+                      pawn_block(chained, Color::Black).empty(),
+                  "family R: the pawn contacts in known positions");
+            const auto cell = [&](std::uint32_t j) {
+                return sqfeat::relation_cell(static_cast<std::uint32_t>(2 * sqfeat::REL_CENTRED) + j, tscp);
+            };
+            const unsigned all = tscp | sqfeat::RelExtras;
+            const auto base_x = static_cast<std::uint32_t>(2 * sqfeat::REL_CENTRED + sqfeat::REL_EXTRAS);
+            check(cell(0) == 168 && cell(1) == 169 && cell(lp) == 170 && cell(sqfeat::REL_PAWNS - 1) == 170 &&
+                      sqfeat::relation_cell(base_x + 1, all) == 169 && sqfeat::relation_cell(base_x - 1, all) == 167 &&
+                      sqfeat::relation_size(all) == static_cast<int>(base_x) + sqfeat::REL_PAWNS &&
+                      !sqfeat::relation_bits_ok(sqfeat::RelThreats | sqfeat::RelPawns),
+                  "family R: the pawn contacts' cells and block");
+        }
+        // Two or more en prise (bit 9, relr-enprise) in known positions, from either view (flip 0), as offsets from
+        // the block (after the direct blocks: no extras, no pawn contacts): a knight on d3 forking black rooks on c5
+        // and e5 (each en prise to a lower piece, lowest attacker a knight, one attacker on both); a white knight on
+        // d4 attacked by a pawn and an undefended bishop on h4 attacked by a rook (separate attackers); the knight
+        // alone (one en prise: nothing).
+        {
+            const unsigned tsce = sqfeat::RelThreats | sqfeat::RelSupport | sqfeat::RelCentred | sqfeat::RelEnPrise;
+            const auto block = [&](const char* fen, Color view) {
+                Position p;
+                p.set_fen(fen);
+                std::uint32_t in[sqfeat::RELATION_MAX];
+                const int n = sqfeat::relations(p, tsce, view, 0, in);
+                const auto ef = static_cast<std::uint32_t>(2 * sqfeat::REL_CENTRED);
+                std::set<std::uint32_t> got;
+                for (int i = 0; i < n; ++i)
+                    if (in[i] >= ef) got.insert(in[i] - ef);
+                return got;
+            };
+            const std::uint32_t ep = sqfeat::REL_ENPRISE_FLAG;
+            const char* fork = "4k3/8/8/2r1r3/8/3N4/8/7K b - - 0 1";
+            const char* apart = "4k2r/8/8/4p3/3N3B/8/8/4K3 w - - 0 1";
+            const char* single = "4k3/8/8/4p3/3N4/8/8/4K3 w - - 0 1";
+            check(block(fork, Color::Black) == std::set<std::uint32_t>{0, ep + 12137, ep + 12257} &&
+                      block(fork, Color::White) == std::set<std::uint32_t>{2, ep + 30857, ep + 30977} &&
+                      block(apart, Color::White) == std::set<std::uint32_t>{0, ep + 4504, ep + 8612} &&
+                      block(apart, Color::Black) == std::set<std::uint32_t>{2, ep + 23224, ep + 27332} &&
+                      block(single, Color::White).empty() && block(single, Color::Black).empty(),
+                  "family R: two or more en prise in known positions");
+            const auto ef = static_cast<std::uint32_t>(2 * sqfeat::REL_CENTRED);
+            const unsigned all = tsce | sqfeat::RelExtras | sqfeat::RelPawns;
+            const auto base_p = static_cast<std::uint32_t>(2 * sqfeat::REL_CENTRED + sqfeat::REL_EXTRAS + sqfeat::REL_PAWNS);
+            // The pair's cells by the piece's lowest attacker and one attacker on both: the fork's rooks (knight, one
+            // on both) 175, the pawn-attacked knight apart 172, the rook-attacked bishop apart 178, the last input 183.
+            check(sqfeat::relation_cell(ef, tsce) == 171 && sqfeat::relation_cell(ef + 3, tsce) == 171 &&
+                      sqfeat::relation_cell(ef + 4, tsce) == 172 && sqfeat::relation_cell(ef + sqfeat::REL_ENPRISE - 1, tsce) == 183 &&
+                      sqfeat::relation_cell(ef + ep + 12137, tsce) == 175 && sqfeat::relation_cell(ef + ep + 4504, tsce) == 172 &&
+                      sqfeat::relation_cell(ef + ep + 8612, tsce) == 178 &&
+                      sqfeat::relation_cell(base_p, all) == 171 && sqfeat::relation_cell(base_p - 1, all) == 170 &&
+                      sqfeat::relation_cell(base_p + sqfeat::REL_ENPRISE - 1, all) == 183 &&
+                      sqfeat::relation_size(all) == static_cast<int>(base_p) + sqfeat::REL_ENPRISE &&
+                      sqfeat::relation_size(tsce) == static_cast<int>(ef) + sqfeat::REL_ENPRISE &&
+                      !sqfeat::relation_bits_ok(sqfeat::RelThreats | sqfeat::RelEnPrise),
+                  "family R: two or more en prise, its cells and block");
+        }
+        // The available tactics (bit 10, relr-tactics) in known positions (tests 223 and 225's hand positions), from
+        // White's view without mirroring, as offsets from the block (after the direct blocks): Nc7+ forking king and
+        // rook (a checking fork by a knight, key rook); e4-e5 forking two knights (a quiet fork by a pawn, key NN);
+        // Bc4+ skewering king and rook; Bb5 skewering two rooks; Bb5 pinning a knight to the king; the knight leaving
+        // the e-file with a discovered check: Nf6+ and Nd6+ double checks, Nc5 on the queen, and Nf6+ a checking fork
+        // of king and queen too; none where c7 is covered and undefended, none by a pinned knight.
+        {
+            const unsigned tsca = sqfeat::RelThreats | sqfeat::RelSupport | sqfeat::RelCentred | sqfeat::RelTactics;
+            const auto block = [&](const char* fen, Color view) {
+                Position p;
+                p.set_fen(fen);
+                std::uint32_t in[sqfeat::RELATION_MAX];
+                const int n = sqfeat::relations(p, tsca, view, 0, in);
+                const auto ta = static_cast<std::uint32_t>(2 * sqfeat::REL_CENTRED);
+                std::set<std::uint32_t> got;
+                for (int i = 0; i < n; ++i)
+                    if (in[i] >= ta) got.insert(in[i] - ta);
+                return got;
+            };
+            const auto W = Color::White;
+            check(block("r3k3/8/8/1N6/8/8/8/4K3 w - - 0 1", W) == std::set<std::uint32_t>{458} &&
+                      block("r3k3/8/8/1N6/8/8/8/4K3 w - - 0 1", Color::Black) == std::set<std::uint32_t>{1578} &&
+                      block("4k3/8/3n1n2/8/3PP3/8/8/4K3 w - - 0 1", W) == std::set<std::uint32_t>{2920} &&
+                      block("6r1/8/4k3/8/8/8/4B3/4K3 w - - 0 1", W) == std::set<std::uint32_t>{9066} &&
+                      block("4r2k/3r4/8/8/8/3B4/8/7K w - - 0 1", W) == std::set<std::uint32_t>{11168} &&
+                      block("4k3/8/2n5/8/8/3B4/8/4K3 w - - 0 1", W) == std::set<std::uint32_t>{18840} &&
+                      block("4k3/3q4/8/8/4N3/8/8/4R1K1 w - - 0 1", W) == std::set<std::uint32_t>{439, 26350, 26391, 26401} &&
+                      block("r2bk3/8/8/1N6/8/8/8/4K3 w - - 0 1", W).empty() &&
+                      block("r3k3/5b2/8/3N4/8/1K6/8/8 w - - 0 1", W).count(458) == 0,
+                  "family R: the available tactics in known positions");
+            const auto ta = static_cast<std::uint32_t>(2 * sqfeat::REL_CENTRED);
+            const unsigned all = tsca | sqfeat::RelExtras | sqfeat::RelPawns | sqfeat::RelEnPrise;
+            const auto base_a =
+                static_cast<std::uint32_t>(2 * sqfeat::REL_CENTRED + sqfeat::REL_EXTRAS + sqfeat::REL_PAWNS + sqfeat::REL_ENPRISE);
+            // The cells by kind and mover: the knight's checking fork 185, the pawn's quiet fork 189, the bishop's
+            // checking skewer 194, skewer 197 and pin 200, the knight's discovered check 204, the last input 207.
+            check(sqfeat::relation_cell(ta + 458, tsca) == 185 && sqfeat::relation_cell(ta + 2920, tsca) == 189 &&
+                      sqfeat::relation_cell(ta + 9066, tsca) == 194 && sqfeat::relation_cell(ta + 11168, tsca) == 197 &&
+                      sqfeat::relation_cell(ta + 18840, tsca) == 200 && sqfeat::relation_cell(ta + 26350, tsca) == 204 &&
+                      sqfeat::relation_cell(ta, tsca) == 184 && sqfeat::relation_cell(ta + sqfeat::REL_TACTICS - 1, tsca) == 207 &&
+                      sqfeat::relation_cell(base_a, all) == 184 && sqfeat::relation_cell(base_a - 1, all) == 183 &&
+                      sqfeat::relation_cell(base_a + sqfeat::REL_TACTICS - 1, all) == 207 &&
+                      sqfeat::relation_size(all) == static_cast<int>(base_a) + sqfeat::REL_TACTICS &&
+                      sqfeat::relation_size(tsca) == static_cast<int>(ta) + sqfeat::REL_TACTICS &&
+                      sqfeat::relation_cell_name(185) == "available checking fork by knight" &&
+                      sqfeat::relation_cell_name(200) == "available pin by bishop" &&
+                      !sqfeat::relation_bits_ok(sqfeat::RelThreats | sqfeat::RelTactics),
+                  "family R: the available tactics, their cells and block");
+        }
+        // The passers' geometry (bit 11, relr-geometry) in known positions, as offsets from the block, no mirroring: a
+        // pawn on f2 (five moves with the double step) against a king on a4 (five from f8): the race's margin 0 and
+        // no enemy piece (key 6), the kings' distances 7 and 5; from Black's view the other colour and the square
+        // flipped. A pawn on b7 with an own rook behind on b1: the race's margin 2 (key 10), distances 7 and 3, the
+        // rook behind, the 7th uncontested; a black rook on a8 makes it contested and the enemy has a piece (key 11).
+        {
+            const unsigned tscg = sqfeat::RelThreats | sqfeat::RelSupport | sqfeat::RelCentred | sqfeat::RelGeometry;
+            const auto block = [&](const char* fen, Color view) {
+                Position p;
+                p.set_fen(fen);
+                std::uint32_t in[sqfeat::RELATION_MAX];
+                const int n = sqfeat::relations(p, tscg, view, 0, in);
+                const auto gr = static_cast<std::uint32_t>(2 * sqfeat::REL_CENTRED);
+                std::set<std::uint32_t> got;
+                for (int i = 0; i < n; ++i)
+                    if (in[i] >= gr) got.insert(in[i] - gr);
+                return got;
+            };
+            check(block("8/8/8/8/k7/8/5P2/7K w - - 0 1", Color::White) == std::set<std::uint32_t>{6, 409} &&
+                      block("8/8/8/8/k7/8/5P2/7K w - - 0 1", Color::Black) == std::set<std::uint32_t>{20, 6041} &&
+                      block("4k3/1P6/8/8/8/8/8/1R2K3 w - - 0 1", Color::White) == std::set<std::uint32_t>{10, 2711, 6254, 6366} &&
+                      block("r3k3/1P6/8/8/8/8/8/1R2K3 w - - 0 1", Color::White) == std::set<std::uint32_t>{11, 2711, 6254, 6367},
+                  "family R: the passers' geometry in known positions");
+            const auto gr = static_cast<std::uint32_t>(2 * sqfeat::REL_CENTRED);
+            const unsigned all = tscg | sqfeat::RelExtras | sqfeat::RelPawns | sqfeat::RelEnPrise | sqfeat::RelTactics;
+            const auto base_g = static_cast<std::uint32_t>(2 * sqfeat::REL_CENTRED + sqfeat::REL_EXTRAS + sqfeat::REL_PAWNS +
+                                                           sqfeat::REL_ENPRISE + sqfeat::REL_TACTICS);
+            check(sqfeat::relation_cell(gr + 6, tscg) == 208 && sqfeat::relation_cell(gr + 409, tscg) == 209 &&
+                      sqfeat::relation_cell(gr + 6254, tscg) == 210 && sqfeat::relation_cell(gr + 6366, tscg) == 211 &&
+                      sqfeat::relation_cell(gr + sqfeat::REL_GEOMETRY - 1, tscg) == 211 &&
+                      sqfeat::relation_cell(base_g, all) == 208 && sqfeat::relation_cell(base_g - 1, all) == 207 &&
+                      sqfeat::relation_size(all) == static_cast<int>(base_g) + sqfeat::REL_GEOMETRY &&
+                      sqfeat::relation_cell_name(209) == "passer kings' distances" &&
+                      !sqfeat::relation_bits_ok(sqfeat::RelThreats | sqfeat::RelGeometry),
+                  "family R: the passers' geometry, its cells and block");
+        }
+        // Trapped pieces (bit 12, relr-trapped), as offsets from the block, no mirroring: a white bishop on a7
+        // attacked by the rook on a8 (undefended), b8 covered by the rook and Bxb6 by the c7 pawn: trapped, lowest
+        // attacker a rook; from Black's view the other colour and the square flipped. Without the c7 pawn Bxb6 is
+        // safe: nothing.
+        {
+            const unsigned tscm = sqfeat::RelThreats | sqfeat::RelSupport | sqfeat::RelCentred | sqfeat::RelTrapped;
+            const auto block = [&](const char* fen, Color view) {
+                Position p;
+                p.set_fen(fen);
+                std::uint32_t in[sqfeat::RELATION_MAX];
+                const int n = sqfeat::relations(p, tscm, view, 0, in);
+                const auto tp = static_cast<std::uint32_t>(2 * sqfeat::REL_CENTRED);
+                std::set<std::uint32_t> got;
+                for (int i = 0; i < n; ++i)
+                    if (in[i] >= tp) got.insert(in[i] - tp);
+                return got;
+            };
+            const auto tp = static_cast<std::uint32_t>(2 * sqfeat::REL_CENTRED);
+            const unsigned all = tscm | sqfeat::RelExtras | sqfeat::RelPawns | sqfeat::RelEnPrise | sqfeat::RelTactics |
+                                 sqfeat::RelGeometry;
+            const auto base_m = static_cast<std::uint32_t>(2 * sqfeat::REL_CENTRED + sqfeat::REL_EXTRAS + sqfeat::REL_PAWNS +
+                                                           sqfeat::REL_ENPRISE + sqfeat::REL_TACTICS + sqfeat::REL_GEOMETRY);
+            check(block("r3k3/B1p5/1p6/8/8/8/8/4K3 w - - 0 1", Color::White) == std::set<std::uint32_t>{675} &&
+                      block("r3k3/B1p5/1p6/8/8/8/8/4K3 w - - 0 1", Color::Black) == std::set<std::uint32_t>{1971} &&
+                      block("r3k3/B7/1p6/8/8/8/8/4K3 w - - 0 1", Color::White).empty() &&
+                      // Not en prise: a bishop on e2 boxed in by its own pieces (no move at all), from either view; a
+                      // knight on a8 nothing attacks, b6 covered by a pawn and c7 by the king (every move unsafe).
+                      block("4k3/8/8/8/8/3P1P2/4B3/3N1K2 w - - 0 1", Color::White) == std::set<std::uint32_t>{3225} &&
+                      block("4k3/8/8/8/8/3P1P2/4B3/3N1K2 w - - 0 1", Color::Black) == std::set<std::uint32_t>{3817} &&
+                      block("N2k4/p7/8/8/8/8/8/4K3 w - - 0 1", Color::White) == std::set<std::uint32_t>{3184} &&
+                      sqfeat::relation_cell(tp + 3184, tscm) == 216 && sqfeat::relation_cell(tp + 3225, tscm) == 221 &&
+                      sqfeat::relation_cell_name(221) == "no move at all, bishop" &&
+                      sqfeat::relation_cell(tp + 675, tscm) == 213 && sqfeat::relation_cell(tp, tscm) == 212 &&
+                      sqfeat::relation_cell(tp + sqfeat::REL_TRAPPED - 1, tscm) == 223 &&
+                      sqfeat::relation_cell(base_m, all) == 212 && sqfeat::relation_cell(base_m - 1, all) == 211 &&
+                      sqfeat::relation_size(all) == static_cast<int>(base_m) + sqfeat::REL_TRAPPED &&
+                      sqfeat::relation_cell_name(213) == "trapped bishop" &&
+                      !sqfeat::relation_bits_ok(sqfeat::RelThreats | sqfeat::RelTrapped),
+                  "family R: trapped pieces in known positions, their cells and block");
+        }
+        {
+            // King attack geometry (bit 13, relr-king), as offsets from the block, no mirroring. A black bishop on b4
+            // pins the white knight on d2 (defended by its king) to the king on e1, the bishop not attacked: x-ray key
+            // ((0 x 5 + 1) x 2 + 1) x 2 + 0 = 6, a pin (owner 0): 108 + 6 = 114 for White's view. The black queen on
+            // g2, distance 2 from e1, not attacked, the zone (d1 d2 e2 f1 f2) defended on 2 squares or fewer, one
+            // helper (the bishop, attacking d2): ((1 x 2 + 0) x 3 + 0) x 3 + 1 = 19. From Black's view the white king
+            // is the other side's: 54 + 19 and 108 + 2 x 60 + 6. A white king against an undefended black pawn on d2
+            // (rank 6 from Black's side, no queen): 348 + 0 x 12 + 5 x 2 + 0 = 358, and 348 + 24 + 10 from Black's.
+            const unsigned tsck = sqfeat::RelThreats | sqfeat::RelSupport | sqfeat::RelCentred | sqfeat::RelKing;
+            const auto tp = static_cast<std::uint32_t>(2 * sqfeat::REL_CENTRED);
+            const auto block = [&](const char* fen, Color view) {
+                Position p;
+                p.set_fen(fen);
+                std::uint32_t in[sqfeat::RELATION_MAX];
+                const int n = sqfeat::relations(p, tsck, view, 0, in);
+                std::set<std::uint32_t> got;
+                for (int i = 0; i < n; ++i)
+                    if (in[i] >= tp) got.insert(in[i] - tp);
+                return got;
+            };
+            const unsigned all = tsck | sqfeat::RelExtras | sqfeat::RelPawns | sqfeat::RelEnPrise | sqfeat::RelTactics |
+                                 sqfeat::RelGeometry | sqfeat::RelTrapped;
+            const auto base_k = static_cast<std::uint32_t>(2 * sqfeat::REL_CENTRED + sqfeat::REL_EXTRAS + sqfeat::REL_PAWNS +
+                                                           sqfeat::REL_ENPRISE + sqfeat::REL_TACTICS + sqfeat::REL_GEOMETRY +
+                                                           sqfeat::REL_TRAPPED);
+            check(block("r3k3/8/8/8/1b6/8/3N2q1/4K3 w - - 0 1", Color::White) == std::set<std::uint32_t>{19, 114} &&
+                      block("r3k3/8/8/8/1b6/8/3N2q1/4K3 w - - 0 1", Color::Black) == std::set<std::uint32_t>{73, 234} &&
+                      block("4k3/8/8/8/8/8/3p4/4K3 w - - 0 1", Color::White) == std::set<std::uint32_t>{358} &&
+                      block("4k3/8/8/8/8/8/3p4/4K3 w - - 0 1", Color::Black) == std::set<std::uint32_t>{382} &&
+                      block("4k3/8/8/8/8/8/8/4K3 w - - 0 1", Color::White).empty() &&
+                      sqfeat::relation_cell(tp + 19, tsck) == 224 && sqfeat::relation_cell(tp + 114, tsck) == 225 &&
+                      sqfeat::relation_cell(tp + 108 + 60, tsck) == 226 && sqfeat::relation_cell(tp + 358, tsck) == 227 &&
+                      sqfeat::relation_cell(tp + 348 + 12, tsck) == 228 &&
+                      sqfeat::relation_cell(tp + sqfeat::REL_KING_GEOMETRY - 1, tsck) == 228 &&
+                      sqfeat::relation_cell(base_k, all) == 224 && sqfeat::relation_cell(base_k - 1, all) == 223 &&
+                      sqfeat::relation_size(all) == static_cast<int>(base_k) + sqfeat::REL_KING_GEOMETRY &&
+                      sqfeat::relation_cell_name(225) == "x-ray onto the king, a pin" &&
+                      !sqfeat::relation_bits_ok(sqfeat::RelThreats | sqfeat::RelKing),
+                  "family R: king attack geometry in known positions, its cells and block");
+        }
+        for (const unsigned bits : {sqfeat::RelThreats, sqfeat::RelSupport, sqfeat::RelThreats | sqfeat::RelSupport}) {
+            write_test_net(file, 64, 7, true, 8, seven, true, false, 8, 8, 0, 0, 0, bits);
+            check(!nnue::load(file), "nnue: family R without bit 3 refused (bits " + std::to_string(bits) + ")");
+        }
+        for (const unsigned bits : {sqfeat::RelThreats | sqfeat::RelSupport | sqfeat::RelCentred,
+                                    sqfeat::RelThreats | sqfeat::RelSupport | sqfeat::RelCentred | sqfeat::RelExtras,
+                                    sqfeat::RelThreats | sqfeat::RelSupport | sqfeat::RelCentred | sqfeat::RelPawns,
+                                    sqfeat::RelThreats | sqfeat::RelSupport | sqfeat::RelCentred | sqfeat::RelExtras |
+                                        sqfeat::RelPawns,
+                                    sqfeat::RelThreats | sqfeat::RelSupport | sqfeat::RelCentred | sqfeat::RelEnPrise,
+                                    sqfeat::RelThreats | sqfeat::RelSupport | sqfeat::RelCentred | sqfeat::RelExtras |
+                                        sqfeat::RelPawns | sqfeat::RelEnPrise,
+                                    sqfeat::RelThreats | sqfeat::RelSupport | sqfeat::RelCentred | sqfeat::RelTactics,
+                                    sqfeat::RelThreats | sqfeat::RelSupport | sqfeat::RelCentred | sqfeat::RelExtras |
+                                        sqfeat::RelPawns | sqfeat::RelEnPrise | sqfeat::RelTactics,
+                                    sqfeat::RelThreats | sqfeat::RelSupport | sqfeat::RelCentred | sqfeat::RelGeometry,
+                                    sqfeat::RelThreats | sqfeat::RelSupport | sqfeat::RelCentred | sqfeat::RelExtras |
+                                        sqfeat::RelPawns | sqfeat::RelEnPrise | sqfeat::RelTactics | sqfeat::RelGeometry,
+                                    sqfeat::RelThreats | sqfeat::RelSupport | sqfeat::RelCentred | sqfeat::RelTrapped,
+                                    sqfeat::RelThreats | sqfeat::RelSupport | sqfeat::RelCentred | sqfeat::RelExtras |
+                                        sqfeat::RelPawns | sqfeat::RelEnPrise | sqfeat::RelTactics | sqfeat::RelGeometry |
+                                        sqfeat::RelTrapped,
+                                    sqfeat::RelThreats | sqfeat::RelSupport | sqfeat::RelCentred | sqfeat::RelKing,
+                                    sqfeat::RelThreats | sqfeat::RelSupport | sqfeat::RelCentred | sqfeat::RelExtras |
+                                        sqfeat::RelPawns | sqfeat::RelEnPrise | sqfeat::RelTactics | sqfeat::RelGeometry |
+                                        sqfeat::RelTrapped | sqfeat::RelKing}) {
+            write_test_net(file, 64, 7, true, 8, seven, true, false, 8, 8, 0, 0, 0, bits);
+            check(nnue::load(file) && nnue::relations() == bits, "nnue: a file with family R loaded (bits " + std::to_string(bits) + ")");
+            for (const int recorder : {1, 0}) {
+                params::relation_recorder = recorder;
+                const std::string label = "family R, bits " + std::to_string(bits) + (recorder ? ", recorder" : ", lists");
+                check_net(label);
+                check_net(label + ", promotions", "4k3/1P4p1/8/3q4/8/8/1p4P1/4K3 w - - 0 1");
+                check_net(label + ", en passant", "rnbqkbnr/ppp1pppp/8/8/3pP3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 2");
+            }
+            params::relation_recorder = 1;
+        }
+    }
+
     nnue::load("");
     Position pos;
     check(!nnue::active() && evaluate(pos) == eval_parts(pos).total &&
@@ -3081,6 +3830,7 @@ int main(int argc, char** argv) {
     test_label_sampling();
     test_label_rows();
     test_features();
+    test_relation_changes();
     test_tablebases();
     test_datagen();
     test_pawn_features();

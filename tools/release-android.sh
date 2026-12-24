@@ -24,7 +24,7 @@ benches=() names=()
 for level in "${levels[@]}"; do
     name=armv8; [[ $level == *dotprod* ]] && name=armv8-dotprod
     dir=build-android-rel-$version-$name
-    cmake -S . -B "$dir" -G Ninja -DCMAKE_BUILD_TYPE=Release -DARCH="$level" -DEMBED_NET="$net" -DTUNE=OFF \
+    cmake -S . -B "$dir" -G Ninja -DCMAKE_BUILD_TYPE=Release -DARCH="$level" -DEMBED_NET="$net" -DTUNE=OFF -DRESEARCH=OFF \
         -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a \
         -DANDROID_PLATFORM=android-24 -DANDROID_STL=c++_static > "$dir.cmake.log" 2>&1
     cmake --build "$dir" --target chess > "$dir.build.log" 2>&1

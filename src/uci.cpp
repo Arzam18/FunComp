@@ -1,6 +1,7 @@
 #include "uci.h"
 #include "bench.h"
 #include "bingo.h"
+#include "cellrank.h"
 #include "reservoir.h"
 #include "cont_log.h"
 #include "datagen.h"
@@ -78,6 +79,53 @@ void write_telemetry(const std::string& dir, const prune::Stats& stats) {
 }
 }
 
+#ifdef FUNCOMP_RESEARCH
+// One of datatext's options (also a kept-only rescore's choice of positions); false for a key it doesn't take.
+static bool text_option(TextOptions& opt, const std::string& key, const std::string& val) {
+    if(key=="quiet") opt.quiet=val!="0";
+    else if(key=="qsquiet") opt.qs_quiet=std::max(-1,std::stoi(val));
+    else if(key=="label") opt.backward=val=="back";
+    else if(key=="tdlambda") opt.td_lambda=std::clamp(std::stod(val),0.0,1.0);
+    else if(key=="tdplies") opt.td_plies=std::clamp(std::stoi(val),1,32);
+    else if(key=="tdcap") opt.td_cap=std::max(1,std::stoi(val));
+    else if(key=="unscale") opt.unscale=val!="0";
+    else if(key=="cap") opt.cap=std::max(0,std::stoi(val));
+    else if(key=="drawkeep") opt.draw_keep_pct=std::clamp(std::stoi(val),0,100);
+    else if(key=="gamekeep") opt.game_keep_pct=std::clamp(std::stoi(val),0,100);
+    else if(key=="hardscore") opt.hard_score=std::max(0,std::stoi(val));
+    else if(key=="hardswing") opt.hard_swing=std::max(0,std::stoi(val));
+    else if(key=="hardcopies") opt.hard_copies=std::clamp(std::stoi(val),1,10);
+    else if(key=="blend") opt.blend=std::stod(val);
+    else if(key=="blendscale") opt.blend_scale=std::max(1.0,std::stod(val));
+    else if(key=="blendend") opt.blend_end=std::clamp(std::stod(val),0.0,1.0);
+    else if(key=="blendhalf") opt.blend_half=std::max(0.0,std::stod(val));
+    else if(key=="rescale") opt.rescale=std::stod(val);
+    else if(key=="fiftyscale") opt.fifty_scale=std::max(0,std::stoi(val));
+    else if(key=="castleclean") opt.castle_clean=std::max(0,std::stoi(val));
+    else if(key=="drop") opt.drop=slice_bits(val);
+    else if(key=="index") opt.index=val;
+    else if(key=="part") {
+        if(val!="a" && val!="b") throw std::invalid_argument("part is a or b");
+        opt.part=val[0];
+    }
+    else if(key=="thin") {
+        // thin=<threshold>:<rate>,... (e.g. 400:3,1000:10)
+        std::stringstream list(val);
+        for(std::string item; std::getline(list,item,',');) {
+            const auto colon=item.find(':');
+            if(colon==std::string::npos) continue;
+            opt.thin.push_back({std::stoi(item.substr(0,colon)),
+                                std::max(1,std::stoi(item.substr(colon+1)))});
+        }
+        std::sort(opt.thin.begin(),opt.thin.end(),
+                  [](const TextOptions::Thin& a,const TextOptions::Thin& b){
+                      return a.threshold<b.threshold; });
+    }
+    else return false;
+    return true;
+}
+#endif
+
 void uci_loop() {
     if (nnue::embedded()) nnue::load("<embedded>");  // the binary's own network, EvalFile's default
     Position pos;
@@ -121,7 +169,7 @@ void uci_loop() {
         if(cmd=="quit") break;
 
         if(cmd=="uci") {
-            std::cout << "id name FunComp 3.1\n";
+            std::cout << "id name FunComp 3.2\n";
             std::cout << "id author Moxnar\n";
             std::cout << "option name Hash type spin default 64 min 1 max 4096\n";
             std::cout << "option name Threads type spin default 1 min 1 max " << MAX_THREADS << '\n';
@@ -133,12 +181,27 @@ void uci_loop() {
             // The network compiled into the binary when there is one (3.0 on).
             std::cout << "option name EvalFile type string default "
                       << (nnue::embedded() ? "<embedded>" : "<empty>") << '\n';
+#ifdef FUNCOMP_RESEARCH
             // Counters over the whole session, written at exit (for matches).
             std::cout << "option name TelemetryDir type string default <empty>\n";
+            // relr-cells (research): family R's cells left out of its lists (sqfeat::relation_cell()), a comma list.
+            std::cout << "option name RelationDrop type string default none\n";
+            // Family R's families not found at all, by letter (x p e a g m k; sqfeat::family_off): the same values as
+            // RelationDrop over all their cells, without their detection (the t, s, c test, 11-30).
+            std::cout << "option name RelationFamilyDrop type string default none\n";
+            // Family R's hybrid path (nnue::relation_hybrid): the same values on or off, off only to check it.
+            std::cout << "option name RelationHybrid type check default true\n";
+#endif
             std::cout << "option name SyzygyProbeLimit type spin default " << tb::probe_limit
                       << " min 0 max 7\n";
             std::cout << "option name SyzygyProbeDepth type spin default " << tb::probe_depth
                       << " min 1 max 100\n";
+#ifndef TUNE
+            // Settable in every build (params.h: each network has its own scale), so listed in every build too: a
+            // GUI or fastchess sends only the options an engine lists (12-12: tree collection's games ran at the
+            // default 192 while its replay, setting it directly, searched at 155). A TUNE build lists it below.
+            std::cout << "option name NnueScale type spin default " << params::nnue_scale << " min 30 max 400\n";
+#endif
 #ifdef TUNE
             // Diagnostics and tuning only; still settable in any build.
             std::cout << "option name PruneVerify type spin default 0 min 0 max 1000000\n";
@@ -167,6 +230,48 @@ void uci_loop() {
             } else if(name=="Hash" && !value.empty()) {
                 const long mb=std::stol(value);
                 pool.resize_hash(static_cast<std::size_t>(std::clamp(mb,1L,4096L)));
+            } else if(name=="RelationDrop") {
+                // relr-cells (research): the cells relations() leaves out; "none" or empty: every one kept. The hash
+                // keeps raw evals, so it starts afresh.
+                finish_search();
+                sqfeat::cell_drop = {};
+                sqfeat::cell_drop_any = false;
+                // Cells separated by ',' or '+' (the match queue's options_a= splits on commas: test 220's pairs).
+                std::string list=value;
+                std::replace(list.begin(),list.end(),'+',',');
+                std::stringstream vs(list);
+                std::string t;
+                while(std::getline(vs,t,',')) {
+                    if(t.empty() || t=="none") continue;
+                    const int k=std::stoi(t);
+                    if(k<0 || k>=sqfeat::RELATION_CELLS) continue;
+                    sqfeat::cell_drop[static_cast<std::size_t>(k)]=true;
+                    sqfeat::cell_drop_any=true;
+                }
+                sqfeat::cells_changed();
+                pool.new_game();
+            } else if(name=="RelationHybrid") {
+                finish_search();
+                nnue::relation_hybrid = value!="false";
+                pool.new_game();
+            } else if(name=="RelationFamilyDrop") {
+                // Letters as --relations names them; others (t s c, "none") ignored. The hash keeps raw evals.
+                finish_search();
+                unsigned off=0;
+                for(const char c : value=="none" ? std::string() : value) {  // "none" spells an e
+                    switch(c) {
+                        case 'x': off|=sqfeat::RelExtras; break;
+                        case 'p': off|=sqfeat::RelPawns; break;
+                        case 'e': off|=sqfeat::RelEnPrise; break;
+                        case 'a': off|=sqfeat::RelTactics; break;
+                        case 'g': off|=sqfeat::RelGeometry; break;
+                        case 'm': off|=sqfeat::RelTrapped; break;
+                        case 'k': off|=sqfeat::RelKing; break;
+                        default: break;
+                    }
+                }
+                sqfeat::family_off=off;
+                pool.new_game();
             } else if(name=="TelemetryDir") {
                 telemetry_dir = value=="<empty>" ? std::string() : value;
             } else if(name=="EvalFile") {
@@ -192,9 +297,28 @@ void uci_loop() {
                               << (nnue::square_families() & sqfeat::Attacked ? ", attacked squares" : "")
                               << (nnue::square_families() & sqfeat::LeastAttacker ? ", least attackers" : "")
                               << (nnue::square_families() & sqfeat::KingZone ? ", king zone" : "")
+                              << (nnue::square_families() & sqfeat::Threatened ? ", threatened by lesser pieces" : "")
                               << (nnue::square_families() & sqfeat::PawnPieces ? ", pawn-piece predicates" : "")
                               << (nnue::square_families() & sqfeat::ControlCounts ? ", control counts" : "")
                               << (nnue::square_families() & sqfeat::Mobility ? ", mobility" : "")
+                              << (nnue::piece_states() ? ", piece states" : "")
+                              << (nnue::relations() ? std::string(", family R (") +
+                                                          (nnue::relations() & sqfeat::RelThreats ? "threats " : "") +
+                                                          (nnue::relations() & sqfeat::RelSupport ? "support " : "") +
+                                                          (nnue::relations() & sqfeat::RelCentred ? "target-centred" : "") +
+                                                          (nnue::relations() & sqfeat::RelExtras ? ", extras" : "") +
+                                                          (nnue::relations() & sqfeat::RelPawns ? ", pawn contacts" : "") +
+                                                          (nnue::relations() & sqfeat::RelEnPrise ? ", en prise" : "") +
+                                                          (nnue::relations() & sqfeat::RelTactics ? ", tactics" : "") +
+                                                          (nnue::relations() & sqfeat::RelGeometry ? ", passers' geometry" : "") +
+                                                          (nnue::relations() & sqfeat::RelTrapped ? ", trapped" : "") +
+                                                          (nnue::relations() & sqfeat::RelKing ? ", king attack geometry)" : ")")
+                                                    : std::string())
+                              << (nnue::attack_states() ? std::string(", family A (") +
+                                                              (nnue::attack_states() & sqfeat::AttackIncoming ? "incoming" : "") +
+                                                              (nnue::attack_states() == sqfeat::ATTACK_BITS ? " " : "") +
+                                                              (nnue::attack_states() & sqfeat::AttackOutgoing ? "outgoing" : "") + ")"
+                                                        : std::string())
                               << "; " << nnue::evaluation_path() << '\n'
                               << std::flush;
                 else if(!value.empty() && value!="<empty>")
@@ -377,6 +501,7 @@ void uci_loop() {
                       << '\n';
         } else if(cmd=="d") {
             print_board(pos);
+#ifdef FUNCOMP_RESEARCH  // research commands (off in release builds: CMake RESEARCH)
         } else if(cmd=="nnueinputs") {
             // Debugging: the loaded network's active inputs for the current
             // position, side to move's view first (see nnue.h).
@@ -390,18 +515,63 @@ void uci_loop() {
                 std::cout << "\nntm";
                 for(const int i : ntm) std::cout << ' ' << i;
                 std::cout << "\nbucket " << nnue::output_bucket(pos) << std::endl;
+                if(nnue::line_slice()) {  // likewise
+                    nnue::line_inputs(pos, stm, ntm);
+                    std::cout << "lines stm";
+                    for(const int i : stm) std::cout << ' ' << i;
+                    std::cout << "\nlines ntm";
+                    for(const int i : ntm) std::cout << ' ' << i;
+                    std::cout << std::endl;
+                }
+                if(nnue::pawn_slice()) {  // likewise (the pawn predicates' slice, each view sorted)
+                    nnue::pawn_slice_inputs(pos, stm, ntm);
+                    std::cout << "pawns stm";
+                    for(const int i : stm) std::cout << ' ' << i;
+                    std::cout << "\npawns ntm";
+                    for(const int i : ntm) std::cout << ' ' << i;
+                    std::cout << std::endl;
+                }
+                if(nnue::empty_slice()) {  // likewise (family E, each view sorted)
+                    nnue::empty_inputs(pos, stm, ntm);
+                    std::cout << "empty stm";
+                    for(const int i : stm) std::cout << ' ' << i;
+                    std::cout << "\nempty ntm";
+                    for(const int i : ntm) std::cout << ' ' << i;
+                    std::cout << std::endl;
+                }
+                if(nnue::threat_block() || nnue::threat_slice()) {  // likewise (the slice reads the same inputs)
+                    nnue::threat_inputs(pos, stm, ntm);
+                    std::cout << "side stm";
+                    for(const int i : stm) std::cout << ' ' << i;
+                    std::cout << "\nside ntm";
+                    for(const int i : ntm) std::cout << ' ' << i;
+                    std::cout << std::endl;
+                }
+                if(nnue::material_network()) {  // as the trainer's --print-features prints them
+                    nnue::material_inputs(pos, stm, ntm);
+                    std::cout << "material stm";
+                    for(const int i : stm) std::cout << ' ' << i;
+                    std::cout << "\nmaterial ntm";
+                    for(const int i : ntm) std::cout << ' ' << i;
+                    std::cout << std::endl;
+                }
             }
+#endif
         } else if(cmd=="eval") {
             // Static evaluation with the initiative term broken down (not
             // corrected, not fifty-move scaled).
             initiative::print_trace(pos, std::cout);
             std::cout << "info string static eval " << evaluate(pos) << " cp (side to move)"
                       << std::endl;
+            if(nnue::material_network())
+                std::cout << "info string material " << nnue::material_eval(pos) << " cp of it (side to move)"
+                          << std::endl;
         } else if(cmd=="bench") {
             // "bench [depth]"
             int depth=BENCH_DEPTH;
             ss>>depth;
             bench(pool.main(),depth,std::cout);
+#ifdef FUNCOMP_RESEARCH  // research commands (off in release builds: CMake RESEARCH)
         } else if(cmd=="pstats") {
             // "pstats" prints pruning statistics accumulated since the last
             // "pstats reset"; "pstats reset" clears them.
@@ -429,7 +599,7 @@ void uci_loop() {
             else game_telemetry(pool.main(),opt,std::cout);
         } else if(cmd=="treesample") {
             // "treesample in=<pgn>|fens=<file> out=<file> [positions=N] [nodes=N]
-            //  [rate=N] [minply=N] [seed=N]": the positions where the search
+            //  [rate=N] [minply=N] [seed=N] [anchordepth=D] [anchormax=D] [bin=0|1] [nodesmin=N]": the positions where the search
             // reads its static eval, on positions from a PGN's games or a list;
             // see tree_sample.h.
             TreeSampleOptions opt;
@@ -446,10 +616,66 @@ void uci_loop() {
                 else if(key=="rate") opt.rate=std::max(1,std::stoi(val));
                 else if(key=="minply") opt.min_ply=std::max(0,std::stoi(val));
                 else if(key=="seed") opt.seed=std::stoull(val);
+                else if(key=="anchordepth") opt.anchor_depth=std::max(0,std::stoi(val));  // test 193's subtrees
+                else if(key=="anchormax") opt.anchor_max=std::max(0,std::stoi(val));
+                else if(key=="bin") opt.binary=val!="0";  // test 195: the trainer's records
+                else if(key=="nodesmin") opt.nodes_min=std::stoull(val);
             }
             if((opt.in.empty() && opt.fens.empty()) || opt.out.empty())
                 std::cout << "info string treesample needs in=<pgn> or fens=<file>, and out=<file>" << std::endl;
             else tree_sample(pool.main(),opt,std::cout);
+        } else if(cmd=="treereplay") {
+            // "treereplay in=<pgn> out=<prefix> [player=<name part>] [source=0|1] [rates=q,m1-3,m4-6,m7-9,m10-13,
+            //  m14-20,m21+] [seed=N] [games=N]": fastchess games (notation=uci nodes=true) replayed game-faithfully
+            // with the tree tags on (tree_sample.h; research builds, CONT_LOG).
+            TreeReplayOptions opt;
+            std::string tok;
+            while(ss>>tok) {
+                const auto eq=tok.find('=');
+                if(eq==std::string::npos) continue;
+                const std::string key=tok.substr(0,eq), val=tok.substr(eq+1);
+                if(key=="in") opt.in=val;
+                else if(key=="out") opt.out=val;
+                else if(key=="player") opt.player=val;
+                else if(key=="source") opt.source=std::stoi(val);
+                else if(key=="seed") opt.seed=std::stoull(val);
+                else if(key=="games") opt.games=std::stoi(val);
+                else if(key=="rates") {
+                    std::vector<double> r;
+                    std::stringstream rs(val);
+                    std::string part;
+                    while(std::getline(rs,part,',')) r.push_back(std::stod(part));
+                    if(r.size()==static_cast<std::size_t>(TreeTagger::STRATA)) opt.rates=r;
+                    else std::cout << "info string treereplay: rates needs " << TreeTagger::STRATA << " values" << std::endl;
+                }
+            }
+            if(opt.in.empty() || opt.out.empty())
+                std::cout << "info string treereplay needs in=<pgn> and out=<prefix>" << std::endl;
+            else tree_replay(pool.main(),opt,std::cout);
+        } else if(cmd=="treegames") {
+            // "treegames in=<a.fctt>[,<b.fctt>...] out=<file> [kinds=mqg] [cap=N] [dedup=0|1] [pick=<file>]
+            //  [worker=N]": tree records as one-position games for rescore; see tree_sample.h.
+            TreeGamesOptions opt;
+            std::string tok;
+            while(ss>>tok) {
+                const auto eq=tok.find('=');
+                if(eq==std::string::npos) continue;
+                const std::string key=tok.substr(0,eq), val=tok.substr(eq+1);
+                if(key=="in") {
+                    std::stringstream list(val);
+                    for(std::string item; std::getline(list,item,',');)
+                        if(!item.empty()) opt.in.push_back(item);
+                }
+                else if(key=="out") opt.out=val;
+                else if(key=="kinds") opt.kinds=val;
+                else if(key=="cap") opt.cap=std::max(0,std::stoi(val));
+                else if(key=="dedup") opt.dedup=val!="0";
+                else if(key=="pick") opt.pick=val;
+                else if(key=="worker") opt.worker=std::clamp(std::stoi(val),0,65535);
+            }
+            if(opt.in.empty() || opt.out.empty())
+                std::cout << "info string treegames needs in=<fctt files> and out=<file>" << std::endl;
+            else tree_games(opt,std::cout);
         } else if(cmd=="evalfens") {
             // "evalfens in=<file> out=<file> [nodes=N] [skip=N] [count=N]": the
             // raw eval, a quiescence search and a search to N nodes for each
@@ -608,7 +834,7 @@ void uci_loop() {
             //  [maxopenscore=CP] [maxplies=N] [hash=MB] [adjscore=CP]
             //  [adjplies=N] [adjphase=N] [adjtb=0|1] [adjdraw=CP]
             //  [adjdrawplies=N] [adjdrawply=N] [adjpct=PCT] [adjmate=N]
-            //  [sharenet=0|1]
+            //  [sharenet=0|1] [tbsearch=N]
             //  [starts=<prefix>] [startspct=PCT] [startmix=E:L:N] [startplies=A-B]
             //  [startstride=N]
             //  [castlelong=PCT] [castlelongby=PLY]": self-play
@@ -650,6 +876,7 @@ void uci_loop() {
                 else if(key=="adjdraw") opt.adj_draw_score=std::max(0,std::stoi(val));
                 else if(key=="adjmate") opt.adj_mate=std::max(0,std::stoi(val));
                 else if(key=="sharenet") opt.share_net=val!="0";
+                else if(key=="tbsearch") opt.tb_search=std::clamp(std::stoi(val),0,7);
                 else if(key=="adjdrawplies") opt.adj_draw_plies=std::max(1,std::stoi(val));
                 else if(key=="adjdrawply") opt.adj_draw_ply=std::max(0,std::stoi(val));
                 else if(key=="adjpct") opt.adj_pct=std::clamp(std::stoi(val),0,100);
@@ -702,6 +929,24 @@ void uci_loop() {
                 nnue::dump_layer1_inputs(nullptr);
             }
             if(dump) std::fclose(dump);
+        } else if(cmd=="emptystudy") {
+            // "emptystudy in=<data file or directory> out=<file> [max=N] [fens=1]": family E's inputs on nnueeval's
+            // positions, and with a family E network each one's effect switched off; see datagen.h (test 198).
+            std::string in, out, tok;
+            std::uint64_t max = 0;
+            bool fens = false;
+            while(ss>>tok) {
+                const auto eq=tok.find('=');
+                if(eq==std::string::npos) continue;
+                const std::string key=tok.substr(0,eq), val=tok.substr(eq+1);
+                if(key=="in") in=val;
+                else if(key=="out") out=val;
+                else if(key=="max") max=std::stoull(val);
+                else if(key=="fens") fens=val!="0";
+            }
+            std::ofstream file(out);
+            if(in.empty() || !file) std::cout << "info string emptystudy needs in=<data> and writable out=<file>" << std::endl;
+            else std::cout << "info string emptystudy: " << nnue_empty_study(in,max,file,fens) << " positions" << std::endl;
         } else if(cmd=="labelpgn") {
             // "labelpgn in=<pgn> out=<file> [softnodes=N] [hardnodes=N] [hash=MB]
             //  [skip=plies] [worker=N] [seed=N]": FunComp's labels for games
@@ -726,9 +971,12 @@ void uci_loop() {
             else label_pgn(opt,std::cout);
         } else if(cmd=="rescore") {
             // "rescore in=<data> out=<new data> [softnodes=N] [hardnodes=N]
-            //  [softscale=0|1] [hash=MB] [games=N] [roll=N,N,...] [backpass=N]":
+            //  [softscale=0|1] [hash=MB] [games=N] [roll=N,N,...] [backpass=N]
+            //  [mindepth=N] [dropsoftnodes=N] [drophardnodes=N] [tbsearch=N]
+            //  [keptonly=0|1 <datatext's options as the source was exported>] [warmup=N] [resume=0|1]":
             // new labels for stored positions with the loaded network, rolled
-            // down the played line or by a backward pass; see datagen.h.
+            // down the played line or by a backward pass; kept-only, only the
+            // positions that export keeps; see datagen.h.
             RescoreOptions opt;
             std::string tok;
             while(ss>>tok) {
@@ -743,11 +991,19 @@ void uci_loop() {
                 else if(key=="hash") opt.hash_mb=std::max(1,std::stoi(val));
                 else if(key=="games") opt.games=std::stoull(val);
                 else if(key=="backpass") opt.back_pass=std::stoull(val);
+                else if(key=="mindepth") opt.min_depth=std::clamp(std::stoi(val),0,64);
+                else if(key=="dropsoftnodes") opt.drop_soft_nodes=std::stoull(val);
+                else if(key=="drophardnodes") opt.drop_hard_nodes=std::stoull(val);
+                else if(key=="tbsearch") opt.tb_search=std::clamp(std::stoi(val),0,7);
                 else if(key=="roll") {
                     std::stringstream list(val);
                     for(std::string item; std::getline(list,item,',');)
                         if(!item.empty()) opt.roll.push_back(std::stoull(item));
                 }
+                else if(key=="keptonly") opt.kept_only=val!="0";
+                else if(key=="warmup") opt.warm_up=std::stoull(val);
+                else if(key=="resume") opt.resume=val!="0";
+                else text_option(opt.keep,key,val);
             }
             if(opt.in.empty() || opt.out.empty())
                 std::cout << "info string rescore needs in=<data> and out=<new data>" << std::endl;
@@ -769,43 +1025,7 @@ void uci_loop() {
                 const std::string key=tok.substr(0,eq), val=tok.substr(eq+1);
                 if(key=="in") in=val;
                 else if(key=="out") out=val;
-                else if(key=="quiet") opt.quiet=val!="0";
-                else if(key=="qsquiet") opt.qs_quiet=std::max(-1,std::stoi(val));
-                else if(key=="label") opt.backward=val=="back";
-                else if(key=="tdlambda") opt.td_lambda=std::clamp(std::stod(val),0.0,1.0);
-                else if(key=="tdplies") opt.td_plies=std::clamp(std::stoi(val),1,32);
-                else if(key=="tdcap") opt.td_cap=std::max(1,std::stoi(val));
-                else if(key=="unscale") opt.unscale=val!="0";
-                else if(key=="cap") opt.cap=std::max(0,std::stoi(val));
-                else if(key=="drawkeep") opt.draw_keep_pct=std::clamp(std::stoi(val),0,100);
-                else if(key=="gamekeep") opt.game_keep_pct=std::clamp(std::stoi(val),0,100);
-                else if(key=="hardscore") opt.hard_score=std::max(0,std::stoi(val));
-                else if(key=="hardswing") opt.hard_swing=std::max(0,std::stoi(val));
-                else if(key=="hardcopies") opt.hard_copies=std::clamp(std::stoi(val),1,10);
-                else if(key=="blend") opt.blend=std::stod(val);
-                else if(key=="blendscale") opt.blend_scale=std::max(1.0,std::stod(val));
-                else if(key=="rescale") opt.rescale=std::stod(val);
-                else if(key=="fiftyscale") opt.fifty_scale=std::max(0,std::stoi(val));
-                else if(key=="castleclean") opt.castle_clean=std::max(0,std::stoi(val));
-                else if(key=="drop") opt.drop=slice_bits(val);
-                else if(key=="index") opt.index=val;
-                else if(key=="part") {
-                    if(val!="a" && val!="b") throw std::invalid_argument("part is a or b");
-                    opt.part=val[0];
-                }
-                else if(key=="thin") {
-                    // thin=<threshold>:<rate>,... (e.g. 400:3,1000:10)
-                    std::stringstream list(val);
-                    for(std::string item; std::getline(list,item,',');) {
-                        const auto colon=item.find(':');
-                        if(colon==std::string::npos) continue;
-                        opt.thin.push_back({std::stoi(item.substr(0,colon)),
-                                            std::max(1,std::stoi(item.substr(colon+1)))});
-                    }
-                    std::sort(opt.thin.begin(),opt.thin.end(),
-                              [](const TextOptions::Thin& a,const TextOptions::Thin& b){
-                                  return a.threshold<b.threshold; });
-                }
+                else text_option(opt,key,val);
             }
             std::ofstream file(out);
             if(in.empty() || out.empty() || !file)
@@ -870,9 +1090,10 @@ void uci_loop() {
                 std::cout << "info string datashuffle: a number expected in mem=, seed= or record=" << std::endl;
             }
         } else if(cmd=="relabel") {
-            // "relabel in=<file> out=<file> [scale=180]": a training file's
-            // scores replaced by the loaded network's static evaluations (round
-            // 6's distillation). See datagen.h.
+            // "relabel in=<file> out=<file> [scale=180] [diff=0|1] [limit=N]": a
+            // training file's scores replaced by the loaded network's static
+            // evaluations (round 6's distillation), or with diff by those less
+            // the old scores (test 195). See datagen.h.
             RelabelOptions opt;
             std::string tok;
             try {
@@ -883,6 +1104,8 @@ void uci_loop() {
                     if(key=="in") opt.in=val;
                     else if(key=="out") opt.out=val;
                     else if(key=="scale") opt.scale=std::stoi(val);
+                    else if(key=="diff") opt.diff=val!="0";
+                    else if(key=="limit") opt.limit=std::max(0,std::stoi(val));
                 }
                 if(opt.in.empty() || opt.out.empty())
                     std::cout << "info string relabel needs in=<file> and out=<file>" << std::endl;
@@ -890,6 +1113,25 @@ void uci_loop() {
             } catch(const std::exception&) {
                 std::cout << "info string relabel: a number expected in scale=" << std::endl;
             }
+        } else if(cmd=="cellrank") {
+            // relr-cells (research): family R's cells ranked by value per change (cellrank.h).
+            std::string rest;
+            std::getline(ss,rest);
+            cell_rank(rest);
+        } else if(cmd=="relcost") {
+            // relr-cells (research, test 268): family R's detection timed a family (cellrank.h).
+            std::string rest;
+            std::getline(ss,rest);
+            relation_costs(rest);
+        } else if(cmd=="cellmap") {
+            // relr-cells (research): "cellmap <family R bits>": every input's cell, one a line (-1 none), for the
+            // trainer's --print-cells to be compared with.
+            unsigned bits=0;
+            ss >> bits;
+            std::string out;
+            for(int i=0;i<sqfeat::relation_size(bits);++i)
+                out += std::to_string(sqfeat::relation_cell(static_cast<std::uint32_t>(i),bits)) + '\n';
+            std::cout << out << std::flush;
         } else if(cmd=="datadump" || cmd=="datastats") {
             // "datadump in=<file> [games=N] [back=1]": every searched position of the
             // games, one line each; "datastats in=<file or directory>":
@@ -912,6 +1154,7 @@ void uci_loop() {
             else if(cmd=="datadump") dump_data(in,games,std::cout,back);
             else data_stats(in,std::cout,scale);
             std::cout << std::flush;
+#endif
         }
     } catch(const std::logic_error&) {
         // A number that doesn't parse or doesn't fit (std::stoi and the like

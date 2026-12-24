@@ -29,12 +29,10 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 [[package]]
 name = "bullet-compiler"
 version = "0.1.0"
-source = "git+https://github.com/jw1912/bullet#c004ebf04025edf91c6ccac47e72d561062a46b5"
 
 [[package]]
 name = "bullet-gpu"
 version = "0.1.0"
-source = "git+https://github.com/jw1912/bullet#c004ebf04025edf91c6ccac47e72d561062a46b5"
 dependencies = [
  "bullet-compiler",
 ]
@@ -42,7 +40,6 @@ dependencies = [
 [[package]]
 name = "bullet-trainer"
 version = "0.1.0"
-source = "git+https://github.com/jw1912/bullet#c004ebf04025edf91c6ccac47e72d561062a46b5"
 dependencies = [
  "bullet-compiler",
  "bullet-gpu",
@@ -53,7 +50,6 @@ dependencies = [
 [[package]]
 name = "bullet_lib"
 version = "1.0.0"
-source = "git+https://github.com/jw1912/bullet#c004ebf04025edf91c6ccac47e72d561062a46b5"
 dependencies = [
  "bullet-compiler",
  "bullet-gpu",

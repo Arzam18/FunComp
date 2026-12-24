@@ -195,21 +195,21 @@ inline FUNCOMP_PARAM int tt_pv_inherit_depth = 3;
 // update weighs min(depth + 1, corr_weight_max) / 256, and the correction
 // is capped at +-corr_limit centipawns.
 inline FUNCOMP_PARAM int corr_weight_max = 14;
-inline FUNCOMP_PARAM int corr_limit = 24;
+inline FUNCOMP_PARAM int corr_limit = 25;
 // Non-pawn correction history: the same per side to move and each
 // colour's non-pawn pieces (king included), updated alike; their sum
 // enters the eval weighted by corr_nonpawn_weight/256 (0 turns it off).
-inline FUNCOMP_PARAM int corr_nonpawn_weight = 181;
+inline FUNCOMP_PARAM int corr_nonpawn_weight = 186;
 // Continuation correction history: the same per side to move and the move
 // that led to the position (its piece and destination), updated alike and
 // weighted corr_cont_weight/256 (0 turns it off). Main-search nodes only:
 // quiescence doesn't record its moves.
-inline FUNCOMP_PARAM int corr_cont_weight = 120;
+inline FUNCOMP_PARAM int corr_cont_weight = 123;
 // Reverse futility and futility margins grow by corr_margin_pct percent of
 // the correction's size: where correction history moves the eval a lot,
 // the eval is less sure. 0 turns it off (as before the 2.0 tune; alone at
 // 50 it was flat, +2.1 +- 7.4 Elo, 4056 games).
-inline FUNCOMP_PARAM int corr_margin_pct = 60;
+inline FUNCOMP_PARAM int corr_margin_pct = 64;
 
 // Fifty-move scaling: the corrected static eval is multiplied by
 // (fifty_scale - halfmove clock) / fifty_scale, so it shrinks toward a
@@ -220,10 +220,11 @@ inline FUNCOMP_PARAM int fifty_scale = 203;
 // The network evaluation (nnue.h): centipawns per unit of its output, the
 // trainer's sigmoid scale (the first network: 120, fitted to self-play
 // results; 3.0's network: 184 matched, 188 after the 3.0 fine tune; 3.1's:
-// 185 matched, 192 after 3.1's focused tune). Used with a network loaded
+// 185 matched, 192 after 3.1's focused tune; 3.2's: 155 fitted, 165 after
+// 3.2's play tune at 40+0.4). Used with a network loaded
 // (EvalFile or the embedded one). Settable in every build (NnueScale),
 // since each network has its own.
-inline int nnue_scale = 192;
+inline int nnue_scale = 165;
 // Halfmove-clock buckets in the hash-table key: with fifty-move scaling a
 // score depends on the clock, which the position's key leaves out. From
 // fifty_hash_start on, every fifty_hash_width half-moves of clock get a
@@ -294,6 +295,13 @@ inline FUNCOMP_PARAM int corr_unscale_fifty = 1;
 // least a draw.
 inline FUNCOMP_PARAM int rep_in_reach = 1;
 
+// Repetitions of the game's own positions as the rules have them (1: on, 0:
+// off; test 314, the author 12-11 after a live game's 0.00s): a position
+// from before the root is a draw only at its third occurrence. A repetition
+// of the root or of a position after it stays a draw at once. 0 scores the
+// second occurrence of a game position as a draw too, as before 12-11.
+inline FUNCOMP_PARAM int rep_game_third = 1;
+
 // Pure search (1: on; ROADMAP step 4b, the author 2026-10-15): the evaluation
 // alone, for testing networks against each other at a fixed depth. Nothing
 // is pruned, reduced or extended (no node- or move-level pruning, null move,
@@ -318,17 +326,29 @@ inline FUNCOMP_PARAM int pure_search = 0;
 // stability when frame_soft_scale), and a root in check or a tablebase root
 // won or lost (positions the export drops) within frame_drop_soft_nodes /
 // frame_drop_hard_nodes when set. 0: off ("go nodes" is a hard limit alone).
+// frame_min_depth: datagen's depth floor (round 5b on: no soft stop before it;
+// the dropped positions get none, as in datagen), for a frame at the current
+// datagen budget (the author, 11-22: the teacher's direct match). Read once a
+// "go", never per node.
 // Options of the frame, not tuned (as PureSearch).
 inline FUNCOMP_PARAM int frame_soft_nodes = 0;
 inline FUNCOMP_PARAM int frame_soft_scale = 0;
 inline FUNCOMP_PARAM int frame_drop_soft_nodes = 0;
 inline FUNCOMP_PARAM int frame_drop_hard_nodes = 0;
+inline FUNCOMP_PARAM int frame_min_depth = 0;
 
 // A layered network's first dense layer in float as trained (1), or in int8
 // with AVX2 (0, the default; nnue.cpp quantizes it at load, a scale a row):
 // the float path is the reference the int8 one is measured against (the
 // author, 2026-10-18: the float layer cost a layered net about 3x a node).
 inline FUNCOMP_PARAM int nnue_layer_float = 0;
+
+// Family R's change recorder (the author, 2026-11-16; nnue.cpp, sqfeat::relation_changes()): with it (1, the
+// default) a move's changes to the board's relations are found from the move alone and their columns go into the
+// values in the move's own pass; without (0) each evaluation finds the board's relations and walks the lists
+// (phase 1, the reference the recorder is checked against: the same values). Read when a search starts: the values
+// of a search in progress follow the one it started with.
+inline FUNCOMP_PARAM int relation_recorder = 1;
 
 // Internal iterative reduction: a PV or cut node with no hash move and at
 // least iir_min_depth plies left is searched one ply shallower. Without a
@@ -339,7 +359,7 @@ inline FUNCOMP_PARAM int iir_reduction = 2;  // plies
 
 // Check extensions: a checking move is searched a ply deeper if its static
 // exchange is at least check_ext_see (0: checks that don't lose material).
-inline FUNCOMP_PARAM int check_ext_see = 171;
+inline FUNCOMP_PARAM int check_ext_see = 180;
 
 // Singular extensions: at depth >= se_min_depth, if the hash move has a
 // lower-bound or exact score from a search at most se_tt_depth_margin plies
@@ -362,7 +382,7 @@ inline FUNCOMP_PARAM int se_double_margin = 12;
 inline FUNCOMP_PARAM int se_max_doubles = 4;
 inline FUNCOMP_PARAM int se_negative = 2;
 // The probe searches the other moves (depth - 1) * se_probe_depth_pct / 100
-// plies deep, and extensions stop past se_ply_mult times the root depth.
+// plies deep (at least 1), and extensions stop past se_ply_mult times the root depth.
 inline FUNCOMP_PARAM int se_probe_depth_pct = 36;
 inline FUNCOMP_PARAM int se_ply_mult = 4;
 // In the probe, the left-out hash move doesn't count towards the other
@@ -390,21 +410,21 @@ inline FUNCOMP_PARAM int ff_main_depth = 0;
 // static eval if it beats beta by rfp_margin per ply, less rfp_improving
 // when the eval is improving.
 inline FUNCOMP_PARAM int rfp_max_depth = 6;
-inline FUNCOMP_PARAM int rfp_margin = 36;
+inline FUNCOMP_PARAM int rfp_margin = 32;
 inline FUNCOMP_PARAM int rfp_improving = 41;
 // At nodes flagged ttPv, the margin grows by rfp_tt_pv_margin: they may
 // well be on the principal variation, where a static-eval cut is riskiest.
 // 500 all but turns RFP off there; 0 treats them like any other node
 // (as before the 2.0 tune; alone at 500 it leaned negative, -5.3 +- 7.4
 // Elo, 4052 games).
-inline FUNCOMP_PARAM int rfp_tt_pv_margin = 77;
+inline FUNCOMP_PARAM int rfp_tt_pv_margin = 76;
 
 // Razoring (non-PV, depth <= razor_max_depth): if the static eval is
 // razor_base + razor_mult * depth^2 below alpha, drop into quiescence and
 // trust it when it confirms the fail low.
 inline FUNCOMP_PARAM int razor_max_depth = 3;
-inline FUNCOMP_PARAM int razor_base = 204;
-inline FUNCOMP_PARAM int razor_mult = 53;
+inline FUNCOMP_PARAM int razor_base = 197;
+inline FUNCOMP_PARAM int razor_mult = 43;
 
 // Null-move pruning (non-PV, depth >= nmp_min_depth, eval >= beta).
 // Reduction R, in 1/1024 ply: nmp_base + depth * nmp_depth_mult
@@ -415,8 +435,8 @@ inline FUNCOMP_PARAM int razor_mult = 53;
 inline FUNCOMP_PARAM int nmp_min_depth = 4;
 inline FUNCOMP_PARAM int nmp_base = 2979;
 inline FUNCOMP_PARAM int nmp_depth_mult = 372;  // a ply per 3 of depth (exact below depth 128)
-inline FUNCOMP_PARAM int nmp_eval_mult = 753;  // a ply per 200 cp
-inline FUNCOMP_PARAM int nmp_eval_max = 1518;
+inline FUNCOMP_PARAM int nmp_eval_mult = 782;  // a ply per 200 cp
+inline FUNCOMP_PARAM int nmp_eval_max = 1553;
 inline FUNCOMP_PARAM int nmp_round_once = 1;
 
 // ProbCut (non-PV, depth >= probcut_min_depth): captures whose static
@@ -425,8 +445,8 @@ inline FUNCOMP_PARAM int nmp_round_once = 1;
 // shallower against that raised bound, after quiescence agrees; one that
 // beats it cuts the node. probcut_min_depth 64 turns it off.
 inline FUNCOMP_PARAM int probcut_min_depth = 3;
-inline FUNCOMP_PARAM int probcut_margin = 95;
-inline FUNCOMP_PARAM int probcut_improving = 4;
+inline FUNCOMP_PARAM int probcut_margin = 87;
+inline FUNCOMP_PARAM int probcut_improving = 6;
 inline FUNCOMP_PARAM int probcut_reduction = 3;
 // ProbCut is skipped when the hash table has a score below the raised bound
 // from at least depth - probcut_tt_margin; its cuts are stored at that depth.
@@ -449,6 +469,12 @@ inline FUNCOMP_PARAM int lmp_max_depth = 9;
 inline FUNCOMP_PARAM int lmp_base = 609;  // in 1/100 move
 inline FUNCOMP_PARAM int lmp_not_improving_pct = 70;  // share of the count when not improving
 inline FUNCOMP_PARAM int lmp_mult = 38;
+// The count at PV nodes, and at nodes that were on the PV but aren't now
+// (the hash entry's PV bit), in percent of the count above (tests 240-246:
+// in a small search the PV and its former lines lose too many quiet moves
+// near the root; 100 leaves the count as it is).
+inline FUNCOMP_PARAM int lmp_pv_pct = 242;  // test 244b round 2; test 246 level at a clock, merged (the author, 11-24)
+inline FUNCOMP_PARAM int lmp_tt_pv_pct = 164;
 
 // Once late move pruning has fired, the move picker drops the remaining
 // quiet moves it would skip (1: sparing the gives_check test and the
@@ -474,27 +500,28 @@ inline FUNCOMP_PARAM int hist_prune_mult = 1699;
 // Futility pruning of quiet moves (reduced depth <= fp_max_depth): skip
 // the move if static eval + fp_base + fp_mult * reduced depth <= alpha.
 inline FUNCOMP_PARAM int fp_max_depth = 13;
-inline FUNCOMP_PARAM int fp_base = 113;
-inline FUNCOMP_PARAM int fp_mult = 141;
+inline FUNCOMP_PARAM int fp_base = 110;
+inline FUNCOMP_PARAM int fp_mult = 139;
 
 // SEE pruning (depth <= see_max_depth): skip captures losing more than
 // see_capture_margin * depth, and quiets losing more than
 // see_quiet_margin * reduced depth^2. Quiescence skips captures whose
 // exchange falls below qs_see_threshold.
 inline FUNCOMP_PARAM int see_max_depth = 7;
-inline FUNCOMP_PARAM int see_capture_margin = 44;
-inline FUNCOMP_PARAM int see_quiet_margin = 17;
-inline FUNCOMP_PARAM int qs_see_threshold = -12;
+inline FUNCOMP_PARAM int see_capture_margin = 52;
+inline FUNCOMP_PARAM int see_quiet_margin = 18;
+inline FUNCOMP_PARAM int qs_see_threshold = -15;
 // The piece values the search's static exchanges count, indexed by
 // PieceType (king last, never captured): see_at_least and see_value read
 // these, and everything else that counts material in exchange terms keeps
 // SEE_VALUE (see.h), which they start equal to. The pawn stays at 100: it
 // is the unit of every threshold above, and ProbCut compares an exchange
 // with the eval. The hand-written values of 09-26 (320, 330, 500, 900)
-// until 3.1's focused tune, which tuned them with the thresholds they meet.
+// until 3.1's focused tune, which tuned them with the thresholds they meet
+// (again in 3.2's play tune).
 // Swapped in alone, without those thresholds, other values can lose:
 // FunHouse's network ratios scored -5.2 +- 7.2 Elo and shrank its tree 44%.
-inline FUNCOMP_PARAM int see_piece_value[6] = {100, 303, 326, 514, 886, 0};
+inline FUNCOMP_PARAM int see_piece_value[6] = {100, 293, 347, 527, 854, 0};
 // Static exchanges value promotions (1): the promoting move gains the new
 // piece less the pawn, and the new piece is what can be taken back; a pawn
 // recapturing on the last rank promotes (to a queen) too. 0 treats every
@@ -506,12 +533,12 @@ inline FUNCOMP_PARAM int see_promo = 1;
 // either way): a capture that has often worked may lose more on paper. 0
 // turns the shift off. On since the 2.0 tune; alone, at 2048 (1/32) it tested flat (-0.8
 // +- 6.4 Elo, 5510 games).
-inline FUNCOMP_PARAM int see_capt_hist_mult = 988;
+inline FUNCOMP_PARAM int see_capt_hist_mult = 999;
 // Delta pruning in quiescence: skip a capture (not a check or promotion)
 // when the stand-pat score plus the captured piece plus qs_delta_margin
 // is still at most alpha. 32000 turns it off. On since the 2.0 tune; alone, at 200 it
 // tested marginal (+2.6 +- 6.4 Elo, LOS 78.5%, 5546 games).
-inline FUNCOMP_PARAM int qs_delta_margin = 693;
+inline FUNCOMP_PARAM int qs_delta_margin = 686;
 // In check, quiescence searches at most qs_quiet_evasions quiet evasions
 // once a score that isn't mated is known (captures always). 256 turns
 // the limit off.
@@ -603,7 +630,7 @@ inline FUNCOMP_PARAM int hindsight_margin = 74;
 // +- 6.5 Elo, 5514 games); the LMR SPSA (run with it on) set the offset to
 // -574, just over half a ply less than a quiet move.
 inline FUNCOMP_PARAM int lmr_captures = 1;
-inline FUNCOMP_PARAM int lmr_bad_capture = -1878;
+inline FUNCOMP_PARAM int lmr_bad_capture = -1725;
 
 // Clamps on a learned guide's output (see pruning.h). Margins may move by
 // guide_margin_pct percent of the hand value, but at least guide_margin_min
@@ -700,12 +727,15 @@ inline const std::vector<Tunable>& tunables() {
         {"DrawPawnlessMargin", &draw_pawnless_margin, 0, 1000},
         {"CorrUnscaleFifty", &corr_unscale_fifty, 0, 1},
         {"RepInReach", &rep_in_reach, 0, 1},
+        {"RepGameThird", &rep_game_third, 0, 1},
         {"PureSearch", &pure_search, 0, 2},
         {"FrameSoftNodes", &frame_soft_nodes, 0, 10000000},
         {"FrameSoftScale", &frame_soft_scale, 0, 1},
         {"FrameDropSoftNodes", &frame_drop_soft_nodes, 0, 10000000},
         {"FrameDropHardNodes", &frame_drop_hard_nodes, 0, 80000000},
+        {"FrameMinDepth", &frame_min_depth, 0, 63},
         {"NnueLayerFloat", &nnue_layer_float, 0, 1},
+        {"RelationRecorder", &relation_recorder, 0, 1},
         {"IirMinDepth", &iir_min_depth, 2, 32},
         {"IirReduction", &iir_reduction, 0, 3},
         {"CheckExtSee", &check_ext_see, -1000, 500},
@@ -748,6 +778,8 @@ inline const std::vector<Tunable>& tunables() {
         {"LmpBase", &lmp_base, 100, 2000},
         {"LmpNotImprovingPct", &lmp_not_improving_pct, 10, 200},
         {"LmpMult", &lmp_mult, 10, 400},
+        {"LmpPvPct", &lmp_pv_pct, 50, 400},
+        {"LmpTtPvPct", &lmp_tt_pv_pct, 50, 400},
         {"LmpInPicker", &lmp_in_picker, 0, 1},
         {"UnderpromoPrune", &underpromo_prune, 0, 1},
         {"HistPruneMaxDepth", &hist_prune_max_depth, -1, 16},

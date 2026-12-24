@@ -1,5 +1,81 @@
 # Changelog
 
+## FunComp 3.2 (2026-12-19)
+
+**Strength.** About **3700 on the CCRL Blitz scale**: 3706 ± 6 from a
+single-threaded gauntlet at 10+0.1, 200 games against each of 3.0's 20
+rated engines (CCRL Blitz 3492-3793), about 40 above 3.1 in the same
+gauntlet (3669 ± 6; CCRL lists 3.1 at 3655). Against 3.1 directly: +33 ± 9
+Elo in 1,000 self-play games from balanced openings (8+0.08: 163 wins, 770
+draws, 67 losses). An estimate on my hardware, not an official CCRL rating.
+
+**Binaries.**
+- `funcomp-3.2-x86-64-v4-vnni.exe`: new, for CPUs with AVX-512 VNNI (AMD
+  Zen 4 and later; Intel Ice Lake, Tiger Lake and Rocket Lake, and Xeons
+  since Cascade Lake). About 3% faster than x86-64-v3 on Zen 4. Not for
+  Intel's desktop CPUs since Alder Lake, which lack AVX-512: if unsure,
+  take x86-64-v3.
+- `funcomp-3.2-x86-64-v3.exe`: for CPUs with AVX2 and BMI2 (Intel
+  Haswell, AMD Zen and later).
+- `funcomp-3.2-x86-64.exe`: for any 64-bit x86 CPU.
+- `funcomp-3.2-android-armv8-dotprod`: for 64-bit ARM CPUs with the dot
+  product instructions (most phones since about 2018). The faster ARM
+  build.
+- `funcomp-3.2-android-armv8`: for any 64-bit ARM CPU (arm64-v8a).
+
+The Android builds run on Android 7 or later. All are statically linked
+and carry the network inside: nothing to download or set. Bench: 1340431
+nodes for x86-64-v3, x86-64-v4-vnni and both ARM builds, 1356457 for
+x86-64 (whose later layers run in plain C++ and round differently). The
+UCI options are 3.1's, with `NnueScale` added (the network's output scale,
+165; set it when `EvalFile` loads another network) and `TelemetryDir` (a
+research option) removed.
+
+**What's new.**
+- *A new network,* trained on 14.1 billion positions of FunComp's own
+  games, labeled by its own search (seven rounds of self-play; 3.1's had
+  five and 4.7 billion). Its first layer has 22 input blocks, 11 by the
+  king's square, each with and without queens on the board (3.1: 7), and
+  its small layers are chosen from 11 output buckets, 8 by material and 3
+  by endgame type (3.1: 8).
+- *Longer training:* about 14 passes over the data (3.1: about 8), then a
+  short final stage on the games' results alone.
+- *The search re-tuned* for the new network, at 8+0.08 and then at
+  40+0.4.
+- *Search changes:* late move pruning searches more moves on the
+  principal variation and its former lines; a position repeated from the
+  game itself (before the search began) is a draw only at its third
+  occurrence; a faster static exchange evaluation.
+- *Pondering:* after a ponderhit, the time already pondered counts toward
+  the move, and a search that would have stopped while pondering stops at
+  the hit.
+
+**Checked before release.**
+- A stress run of 8,000 games on both x86 builds (bullet, 1 s + 0.01 s,
+  and 40 moves in 10 s, 24 at a time): no crashes, disconnects or illegal
+  moves; no time losses at 40 moves in 10 s (see the limitations for
+  bullet).
+- Threads with tablebases in bullet (4 threads, Syzygy, 2+0.02, five
+  games at a time), 2,000 games: no crashes, disconnects, illegal moves or
+  time losses.
+- The VNNI build, 2,000 games each at 1 s + 0.01 s and 40 moves in 10 s
+  (24 at a time, on Zen 4 under Wine): no failures of any kind, and the
+  same bench as x86-64-v3.
+- The Android builds give the x86-64-v3 build's bench under emulation
+  (their speed on a phone is not measured here).
+- The binaries are built from this release's public source, which also
+  builds and passes its tests on Linux.
+
+**Known limitations.**
+- No Chess960.
+- In bullet with every hardware thread busy, about 1 game in 200 was lost
+  on time at 1 s + 0.01 s (104 of 20,000; from 1 in 700 to 1 in 70 between
+  runs of the same build), by 1 to 58 ms. With the machine overloaded
+  (more threads running than the CPU has), 3.2 lost about 1 game in 90 on
+  time at 10+0.1 (3.1 about 1 in 180 in the same games), by up to 31 ms;
+  none once the load was gone. Raise `Move Overhead` (default 30 ms) on a
+  loaded machine.
+
 ## FunComp 3.1 (2026-10-29)
 
 **Strength.** About **3660 on the CCRL Blitz scale**: 3662 ± 8 from a

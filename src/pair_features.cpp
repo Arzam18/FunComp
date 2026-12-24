@@ -73,6 +73,36 @@ Bitboard diagonal_mask(int d) {
     return masks[static_cast<std::size_t>(d)];
 }
 
+// Line control's tables, built once: each square's diagonals of length 3 or
+// more (bits of the numbering), and each diagonal of a view (Black's board
+// flipped, then mirrored left-right when flip is 7) as White's diagonal and
+// back. A diagonal maps onto a diagonal: its squares mapped give the mask.
+struct LineTables {
+    std::array<std::uint32_t, 64> square_diagonals{};
+    std::array<std::array<std::array<std::int8_t, 22>, 2>, 2> absolute{}, in_view{};  // [Black][mirrored][diagonal]
+};
+const LineTables line_tables = [] {
+    LineTables t;
+    for (int d = 0; d < 22; ++d)
+        for (Bitboard m = diagonal_mask(d); m; m &= m - 1)
+            t.square_diagonals[static_cast<std::size_t>(std::countr_zero(m))] |= 1u << d;
+    for (int black = 0; black < 2; ++black)
+        for (int mirrored = 0; mirrored < 2; ++mirrored)
+            for (int v = 0; v < 22; ++v) {
+                Bitboard mask = 0;
+                for (Bitboard b = diagonal_mask(v); b; b &= b - 1)
+                    mask |= bit(std::countr_zero(b) ^ (mirrored ? 7 : 0) ^ (black ? 56 : 0));
+                for (int a = 0; a < 22; ++a)
+                    if (diagonal_mask(a) == mask) {
+                        t.absolute[static_cast<std::size_t>(black)][static_cast<std::size_t>(mirrored)][static_cast<std::size_t>(v)] =
+                            static_cast<std::int8_t>(a);
+                        t.in_view[static_cast<std::size_t>(black)][static_cast<std::size_t>(mirrored)][static_cast<std::size_t>(a)] =
+                            static_cast<std::int8_t>(v);
+                    }
+            }
+    return t;
+}();
+
 // Squares above `a` (for counting each unordered pair once).
 Bitboard above(int a) { return ~((Bitboard{1} << a << 1) - 1); }
 
@@ -193,52 +223,165 @@ int inputs(const Position& pos, unsigned families, Color view, int flip, std::ui
     if (families & ConnectedPairs) slider_pairs(true);
 
     if (families & LineControl) {
-        // The board in the view's coordinates: flipped for Black, mirrored
-        // left-right by `flip`.
-        const auto view_bb = [&](Bitboard b) {
-            if (view == Color::Black) b = __builtin_bswap64(b);
-            if (flip) {
-                b = ((b >> 1) & 0x5555555555555555ULL) | ((b & 0x5555555555555555ULL) << 1);
-                b = ((b >> 2) & 0x3333333333333333ULL) | ((b & 0x3333333333333333ULL) << 2);
-                b = ((b >> 4) & 0x0F0F0F0F0F0F0F0FULL) | ((b & 0x0F0F0F0F0F0F0F0FULL) << 4);
-            }
-            return b;
-        };
-        const Color them = opposite(view);
-        const Bitboard own_pawns = view_bb(pos.pieces(view == Color::White ? WP : BP));
-        const Bitboard their_pawns = view_bb(pos.pieces(them == Color::White ? WP : BP));
-        const auto majors = [&](Color c) {
-            return view_bb(pos.pieces(c == Color::White ? WR : BR) | pos.pieces(c == Color::White ? WQ : BQ));
-        };
-        const auto diagonals = [&](Color c) {
-            return view_bb(pos.pieces(c == Color::White ? WB : BB) | pos.pieces(c == Color::White ? WQ : BQ));
-        };
-        const Bitboard own_major = majors(view), their_major = majors(them);
-        const Bitboard own_diag = diagonals(view), their_diag = diagonals(them);
-        const Bitboard pawns = own_pawns | their_pawns;
+        std::uint32_t lines[MAX_LINE_INPUTS];
+        const int k = line_inputs(line_state(pos), view, flip, lines);
         family([&](auto&& add) {
-            for (int x = 0; x < 8; ++x) {
-                const Bitboard file = FILE_A_BB << x;
-                const int ps = (own_pawns & file ? 2 : 0) + (their_pawns & file ? 1 : 0);
-                const int ms = (own_major & file ? 2 : 0) + (their_major & file ? 1 : 0);
-                if (ms || ps == 0) add(x * 16 + ps * 4 + ms);
-            }
-            for (int y = 0; y < 8; ++y) {
-                const Bitboard rank = Bitboard{0xFF} << (8 * y);
-                const int ms = (own_major & rank ? 2 : 0) + (their_major & rank ? 1 : 0);
-                if (ms) add(128 + y * 4 + ms);
-            }
-            for (int d = 0; d < 22; ++d) {
-                const Bitboard line = diagonal_mask(d);
-                const int ds = (own_diag & line ? 2 : 0) + (their_diag & line ? 1 : 0);
-                if (ds) add(160 + d * 8 + ds * 2 + !(pawns & line));
-            }
+            for (int i = 0; i < k; ++i) add(static_cast<int>(lines[i]));
         });
         offset += LINE_FEATURES;
     }
 
     std::sort(out, out + n);
     return n;
+}
+
+LineState line_state(const Position& pos) {
+    // A side's pieces folded onto rank 1 give its files, onto file a (then
+    // gathered into a byte) its ranks.
+    const auto files = [](Bitboard b) {
+        b |= b >> 32;
+        b |= b >> 16;
+        b |= b >> 8;
+        return static_cast<std::uint8_t>(b);
+    };
+    const auto ranks = [](Bitboard b) {
+        b = (b | b >> 4) & 0x0F0F0F0F0F0F0F0FULL;
+        b = (b | b >> 2) & 0x0303030303030303ULL;
+        b = (b | b >> 1) & 0x0101010101010101ULL;
+        return static_cast<std::uint8_t>((b * 0x0102040810204080ULL) >> 56);
+    };
+    const auto& diagonals = line_tables.square_diagonals;
+    LineState s;
+    for (int c = 0; c < 2; ++c) {
+        const Color side = static_cast<Color>(c);
+        const Bitboard pawns = pos.pieces(side == Color::White ? WP : BP);
+        const Bitboard queens = pos.pieces(side == Color::White ? WQ : BQ);
+        const Bitboard majors = pos.pieces(side == Color::White ? WR : BR) | queens;
+        s.pawns[static_cast<std::size_t>(c)] = files(pawns);
+        s.majors[static_cast<std::size_t>(c)] = files(majors);
+        s.rank_majors[static_cast<std::size_t>(c)] = ranks(majors);
+        for (Bitboard b = pos.pieces(side == Color::White ? WB : BB) | queens; b; b &= b - 1)
+            s.diags[static_cast<std::size_t>(c)] |= diagonals[static_cast<std::size_t>(std::countr_zero(b))];
+        for (Bitboard b = pawns; b; b &= b - 1) s.diag_pawns |= diagonals[static_cast<std::size_t>(std::countr_zero(b))];
+    }
+    return s;
+}
+
+namespace {
+// One line's input in a view, or -1 when it has none: a file (open, or with
+// a major), a rank (with a major), a diagonal (with a bishop or queen).
+// `x`, `y`, `d` the line in the view's numbering, `f`, `r`, `a` in White's.
+int file_input(const LineState& s, std::size_t us, int x, int f) {
+    const unsigned ps = ((s.pawns[us] >> f & 1u) << 1) | (s.pawns[1 - us] >> f & 1u);
+    const unsigned ms = ((s.majors[us] >> f & 1u) << 1) | (s.majors[1 - us] >> f & 1u);
+    return ms || ps == 0 ? static_cast<int>(x * 16 + ps * 4 + ms) : -1;
+}
+int rank_input(const LineState& s, std::size_t us, int y, int r) {
+    const unsigned ms = ((s.rank_majors[us] >> r & 1u) << 1) | (s.rank_majors[1 - us] >> r & 1u);
+    return ms ? static_cast<int>(128 + y * 4 + ms) : -1;
+}
+int diagonal_input(const LineState& s, std::size_t us, int d, int a) {
+    const unsigned ds = ((s.diags[us] >> a & 1u) << 1) | (s.diags[1 - us] >> a & 1u);
+    return ds ? static_cast<int>(160 + d * 8 + ds * 2 + !(s.diag_pawns >> a & 1u)) : -1;
+}
+
+// Each line's code in a state, in White's terms, the lines numbered 0-7 the
+// files, 8-15 the ranks, 16-37 the diagonals (11-01; the author: "including
+// the line slices per line code"): a file's pawns and majors (bits White's
+// pawn, Black's, White's major, Black's), a rank's majors (White's, Black's),
+// a diagonal's bishops or queens and pawns (White's, Black's, a pawn of
+// either side).
+unsigned file_code(const LineState& s, int f) {
+    return (s.pawns[0] >> f & 1u) | (s.pawns[1] >> f & 1u) << 1 | (s.majors[0] >> f & 1u) << 2 | (s.majors[1] >> f & 1u) << 3;
+}
+unsigned rank_code(const LineState& s, int r) { return (s.rank_majors[0] >> r & 1u) | (s.rank_majors[1] >> r & 1u) << 1; }
+unsigned diagonal_code(const LineState& s, int a) {
+    return (s.diags[0] >> a & 1u) | (s.diags[1] >> a & 1u) << 1 | (s.diag_pawns >> a & 1u) << 2;
+}
+
+// A view's input for each line and code ([Black][mirrored][line][code]; -1
+// none), from the functions above on a state holding that code alone.
+using LineCodes = std::array<std::array<std::int16_t, 16>, 38>;
+const std::array<std::array<LineCodes, 2>, 2> line_codes = [] {
+    std::array<std::array<LineCodes, 2>, 2> t{};
+    for (std::size_t black = 0; black < 2; ++black)
+        for (std::size_t mirrored = 0; mirrored < 2; ++mirrored)
+            for (int line = 0; line < 38; ++line)
+                for (unsigned code = 0; code < 16; ++code) {
+                    LineState s;
+                    const auto bit = [&](unsigned b) { return static_cast<std::uint8_t>(code >> b & 1u); };
+                    int input = -1;
+                    if (line < 8) {
+                        const int f = line;
+                        for (std::size_t c = 0; c < 2; ++c) {
+                            s.pawns[c] = static_cast<std::uint8_t>(bit(static_cast<unsigned>(c)) << f);
+                            s.majors[c] = static_cast<std::uint8_t>(bit(2 + static_cast<unsigned>(c)) << f);
+                        }
+                        input = file_input(s, black, f ^ (mirrored ? 7 : 0), f);
+                    } else if (line < 16 && code < 4) {
+                        const int r = line - 8;
+                        for (std::size_t c = 0; c < 2; ++c) s.rank_majors[c] = static_cast<std::uint8_t>(bit(static_cast<unsigned>(c)) << r);
+                        input = rank_input(s, black, black ? 7 - r : r, r);
+                    } else if (line >= 16 && code < 8) {
+                        const int a = line - 16;
+                        for (std::size_t c = 0; c < 2; ++c) s.diags[c] = std::uint32_t{bit(static_cast<unsigned>(c))} << a;
+                        s.diag_pawns = std::uint32_t{bit(2)} << a;
+                        input = diagonal_input(s, black, line_tables.in_view[black][mirrored][static_cast<std::size_t>(a)], a);
+                    }
+                    t[black][mirrored][static_cast<std::size_t>(line)][code] = static_cast<std::int16_t>(input);
+                }
+    return t;
+}();
+}  // namespace
+
+// Each line in turn (11-01: the codes' table here, written for every line and
+// counted when there was an input, measured 0.7% more instructions in all
+// for 0.8 fewer branch misses a node: kept as it was).
+int line_inputs(const LineState& s, Color view, int flip, std::uint32_t* out) {
+    const auto us = static_cast<std::size_t>(view);
+    const auto& absolute = line_tables.absolute[view == Color::Black][flip != 0];
+    int n = 0;
+    const auto add = [&](int input) {
+        if (input >= 0) out[n++] = static_cast<std::uint32_t>(input);
+    };
+    for (int x = 0; x < 8; ++x) add(file_input(s, us, x, x ^ flip));  // the view's files: White's mirrored with its king
+    for (int y = 0; y < 8; ++y) add(rank_input(s, us, y, view == Color::White ? y : 7 - y));  // ranks: Black's from its side
+    for (int d = 0; d < 22; ++d) add(diagonal_input(s, us, d, absolute[static_cast<std::size_t>(d)]));
+    return n;
+}
+
+void line_changes(const LineState& was, const LineState& now, const std::array<int, 2>& flip, LineChanges& changes) {
+    const std::array<const LineCodes*, 2> input{&line_codes[0][flip[0] != 0], &line_codes[1][flip[1] != 0]};
+    changes.n_out[0] = changes.n_out[1] = changes.n_in[0] = changes.n_in[1] = 0;
+    const auto change = [&](int line, unsigned old_code, unsigned new_code) {  // written always, counted when there is one
+        for (std::size_t v = 0; v < 2; ++v) {
+            const auto& codes = (*input[v])[static_cast<std::size_t>(line)];
+            const int o = codes[old_code], i = codes[new_code];
+            changes.out[v][changes.n_out[v]] = static_cast<std::uint32_t>(o);
+            changes.n_out[v] += o >= 0;
+            changes.in[v][changes.n_in[v]] = static_cast<std::uint32_t>(i);
+            changes.n_in[v] += i >= 0;
+        }
+    };
+    // Only the lines whose state changed, each in White's numbering.
+    unsigned files = 0, ranks = 0;
+    for (std::size_t c = 0; c < 2; ++c) {
+        files |= static_cast<unsigned>((was.pawns[c] ^ now.pawns[c]) | (was.majors[c] ^ now.majors[c]));
+        ranks |= static_cast<unsigned>(was.rank_majors[c] ^ now.rank_majors[c]);
+    }
+    const std::uint32_t diags = (was.diags[0] ^ now.diags[0]) | (was.diags[1] ^ now.diags[1]) | (was.diag_pawns ^ now.diag_pawns);
+    for (unsigned m = files; m; m &= m - 1) {
+        const int f = std::countr_zero(m);
+        change(f, file_code(was, f), file_code(now, f));
+    }
+    for (unsigned m = ranks; m; m &= m - 1) {
+        const int r = std::countr_zero(m);
+        change(8 + r, rank_code(was, r), rank_code(now, r));
+    }
+    for (std::uint32_t m = diags; m; m &= m - 1) {
+        const int a = std::countr_zero(m);
+        change(16 + a, diagonal_code(was, a), diagonal_code(now, a));
+    }
 }
 
 }  // namespace pairfeat

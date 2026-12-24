@@ -267,17 +267,29 @@ void Evaluator::reset(const Position& pos) {
         if (nnue::extra_families() && nnue_extras_.empty()) nnue_extras_.resize(STACK_SIZE);
         for (std::size_t i = 0; i < nnue_.size(); ++i)
             nnue_[i].extras = nnue::extra_families() ? &nnue_extras_[i] : nullptr;
+        slot_[0] = 0;
         nnue::refresh(pos, nnue_[0]);
+        lazy_ = nnue::relations_recorded();
+        if (lazy_ && changes_.empty()) changes_.resize(STACK_SIZE), deltas_.resize(STACK_SIZE);
+        applied_[0] = true;
         cache_.reset();
     }
 }
 
-void Evaluator::push(const MoveChanges& changes) {
+void Evaluator::push(const MoveChanges& changes, const Position& after) {
     // With a network the hand-written sums go unread (evaluate() returns the
     // network's score, eval_parts() computes its own): only the network's
     // accumulator moves.
     if (network_) {
-        nnue::update(nnue_[static_cast<std::size_t>(top_)], nnue_[static_cast<std::size_t>(top_) + 1], changes);
+        const auto next = static_cast<std::size_t>(top_) + 1;
+        if (lazy_) {
+            changes_[next] = changes;
+            nnue::relation_delta(changes, after, deltas_[next]);
+            applied_[next] = false;
+        } else {
+            nnue::update(nnue_[slot_[static_cast<std::size_t>(top_)]], nnue_[next], changes, after);
+        }
+        slot_[next] = static_cast<std::uint16_t>(next);
         ++top_;
         return;
     }
@@ -302,12 +314,41 @@ void Evaluator::push(const MoveChanges& changes) {
     stack_[static_cast<std::size_t>(++top_)] = acc;
 }
 
+void Evaluator::push_null() {
+    const auto t = static_cast<std::size_t>(top_);
+    // Evaluating there may rebuild a stale view (the same pieces and castling
+    // rights: the parent's too) or catch up the extra inputs (passed-pawn
+    // quality's depend on the side to move): either way the accumulators hold
+    // values with the inputs they include listed, which the parent's next
+    // evaluation catches up from as from any other. Not copied: 2 x hidden
+    // values a null move (4 KB at 1024).
+    if (network_) slot_[t + 1] = slot_[t];
+    else stack_[t + 1] = stack_[t];
+    ++top_;
+}
+
+// Brings ply `s` up to date from the nearest ply that is (the root always is), each one on the way: a ply's own accumulator
+// (slot_[k] == k) is its move applied to its parent's, slot_[k - 1] (after a null move, the ply that one reads).
+void Evaluator::catch_up(std::size_t s) const {
+    std::array<std::uint16_t, STACK_SIZE> chain;
+    std::size_t n = 0;
+    for (std::size_t k = s; !applied_[k]; k = slot_[k - 1]) chain[n++] = static_cast<std::uint16_t>(k);
+    while (n > 0) {
+        const std::size_t k = chain[--n];
+        nnue::update(nnue_[slot_[k - 1]], nnue_[k], changes_[k], deltas_[k]);
+        applied_[k] = true;
+    }
+}
+
 int Evaluator::evaluate(const Position& pos) const {
     // With a network loaded, it is the evaluation. Otherwise the combining
     // point for the hand-written terms: the PeSTO score, the mop-up term and
     // the initiative term, scaled toward a draw in drawish endings.
-    if (nnue::active())
-        return nnue::evaluate(nnue_[static_cast<std::size_t>(top_)], pos, &cache_);
+    if (nnue::active()) {
+        const std::size_t s = slot_[static_cast<std::size_t>(top_)];
+        if (lazy_ && !applied_[s]) catch_up(s);
+        return nnue::evaluate(nnue_[s], pos, &cache_);
+    }
     const int v = score(stack_[static_cast<std::size_t>(top_)], pos.side_to_move()) +
                   mop_up(pos) + initiative::evaluate(pos);
     const int pct = drawish_pct(pos);

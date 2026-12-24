@@ -30,39 +30,59 @@ bool sentry(Bitboard own, Bitboard opp, Color c, int s) {
 
 }  // namespace
 
+// Each predicate as a set over all of a side's pawns at once (11-08: the
+// pawn-by-pawn form was 2.7% of a predicates net's bench), then the features
+// in increasing order (predicate, colour, square) without a sort. Only
+// candidate and sentry, which count or search per pawn, keep a loop, over the
+// few pawns they can apply to. The same features as before, checked against
+// the pawn-by-pawn form on random structures (tests/search_tests.cpp).
 int features(Bitboard white_pawns, Bitboard black_pawns, std::uint16_t* out) {
-    int n = 0;
+    const auto north_fill = [](Bitboard b) { b |= b << 8; b |= b << 16; return b | b << 32; };
+    const auto south_fill = [](Bitboard b) { b |= b >> 8; b |= b >> 16; return b | b >> 32; };
+    const auto sideways = [](Bitboard b) { return ((b & ~FILE_A_BB) >> 1) | ((b & ~FILE_H_BB) << 1); };
+    Bitboard sets[COUNT][2];
     for (int ci = 0; ci < 2; ++ci) {
         const Color c = static_cast<Color>(ci), o = opposite(c);
         const Bitboard own = ci == 0 ? white_pawns : black_pawns;
         const Bitboard opp = ci == 0 ? black_pawns : white_pawns;
+        // Strictly ahead of (from c's side) and strictly behind some pawn of `b`.
+        const auto front = [&](Bitboard b) { return c == Color::White ? north_fill(b << 8) : south_fill(b >> 8); };
+        const auto rear = [&](Bitboard b) { return c == Color::White ? south_fill(b >> 8) : north_fill(b << 8); };
+        const auto back = [&](Bitboard b) { return c == Color::White ? b >> 8 : b << 8; };  // a rank back
         const Bitboard opp_attacks = pawn_attack_set(o, opp);
-        for (Bitboard b = own; b; b &= b - 1) {
+        const Bitboard own_files = north_fill(own) | south_fill(own);
+        const Bitboard helped = sideways(own | front(own));  // an own pawn beside or behind on an adjacent file
+        const Bitboard passed = own & ~rear(opp | sideways(opp));
+        const Bitboard west = c == Color::White ? (own & ~FILE_A_BB) << 7 : (own & ~FILE_A_BB) >> 9;
+        const Bitboard east = c == Color::White ? (own & ~FILE_H_BB) << 9 : (own & ~FILE_H_BB) >> 7;
+        sets[Isolated][ci] = own & ~sideways(own_files);
+        sets[Doubled][ci] = own & (front(own) | rear(own));
+        sets[Backward][ci] = own & ~helped & back(opp_attacks);
+        sets[Passed][ci] = passed;
+        Bitboard candidate = 0;
+        for (Bitboard b = own & ~passed & ~rear(opp); b; b &= b - 1) {
             const int s = std::countr_zero(b), f = file_of(s);
-            const Bitboard here = bit(s), stop = pawn_push_set(c, here);
-            const Bitboard ahead = ranks_ahead(c, s), beside = RANK_BB[rank_of(s)];
-            const bool passed = !(opp & (file_bb(f) | adjacent_files(f)) & ahead);
-            const int defenders = std::popcount(pawn_attacks(o, s) & own);
-            const Bitboard helpers = own & adjacent_files(f) & (beside | ranks_behind(c, s));
-            const bool active[COUNT] = {
-                !(own & adjacent_files(f)),
-                (own & file_bb(f) & ~here) != 0,
-                !helpers && (stop & opp_attacks) != 0,
-                passed,
-                !passed && !(opp & file_bb(f) & ahead) &&
-                    std::popcount(helpers) >= std::popcount(opp & adjacent_files(f) & ahead),
-                defenders >= 1,
-                defenders >= 2,
-                (own & adjacent_files(f) & beside) != 0,
-                (stop & opp) != 0,
-                (pawn_attacks(c, s) & opp) != 0,
-                sentry(own, opp, c, s),
-            };
-            for (int p = 0; p < COUNT; ++p)
-                if (active[p]) out[n++] = static_cast<std::uint16_t>((p * 2 + ci) * 64 + s);
+            const Bitboard helpers = own & adjacent_files(f) & (RANK_BB[rank_of(s)] | ranks_behind(c, s));
+            if (std::popcount(helpers) >= std::popcount(opp & adjacent_files(f) & ranks_ahead(c, s))) candidate |= bit(s);
         }
+        sets[Candidate][ci] = candidate;
+        sets[Supported][ci] = own & (west | east);
+        sets[DoubleSupported][ci] = own & west & east;
+        sets[Phalanx][ci] = own & sideways(own);
+        sets[Ram][ci] = own & back(opp);
+        sets[Lever][ci] = own & opp_attacks;
+        Bitboard sentries = 0;
+        for (Bitboard b = own & sideways(north_fill(opp) | south_fill(opp)); b; b &= b - 1) {
+            const int s = std::countr_zero(b);
+            if (sentry(own, opp, c, s)) sentries |= bit(s);
+        }
+        sets[Sentry][ci] = sentries;
     }
-    std::sort(out, out + n);
+    int n = 0;
+    for (int p = 0; p < COUNT; ++p)
+        for (int ci = 0; ci < 2; ++ci)
+            for (Bitboard b = sets[p][ci]; b; b &= b - 1)
+                out[n++] = static_cast<std::uint16_t>((p * 2 + ci) * 64 + std::countr_zero(b));
     return n;
 }
 

@@ -12,3 +12,9 @@ bullet_trainer = { git = "https://github.com/jw1912/bullet", package = "bullet-t
 
 [profile.release]
 debug = false
+
+# bullet with FunComp's side block (a second sparse input pair, "side_stm" and "side_nstm"; 2026-10-24): the same
+# revision as the git dependency above, its two changes marked "FunComp's change" (vendor/README.md).
+[patch."https://github.com/jw1912/bullet"]
+bullet_lib = { path = "vendor/bullet/crates/bullet_lib" }
+bullet-trainer = { path = "vendor/bullet/crates/trainer" }

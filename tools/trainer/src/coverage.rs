@@ -27,6 +27,7 @@ pub struct Options {
     pub output_endgame: bool,
     pub steps: u64,      // positions the schedule shows the trainer
     pub starved: u64,    // activations below which an input counts as starved
+    pub dump: Option<String>, // each input's count, one a line (test 189: the search's inputs against the stream's)
 }
 
 pub fn report<I: SparseInputType<RequiredDataType = ChessBoard>>(inputs: &I, o: &Options) {
@@ -62,6 +63,14 @@ pub fn report<I: SparseInputType<RequiredDataType = ChessBoard>>(inputs: &I, o: 
         }
     }
 
+    if let Some(path) = &o.dump {
+        use std::io::Write;
+        let mut f = std::io::BufWriter::new(File::create(path).expect("can't create the dump"));
+        writeln!(f, "# {} positions read, {} inputs", n, counts.len()).expect("can't write the dump");
+        for c in &counts {
+            writeln!(f, "{c}").expect("can't write the dump");
+        }
+    }
     let scale = total as f64 / n.max(1) as f64;
     let full = |c: u64| c as f64 * scale;
     let activations: f64 = counts.iter().map(|&c| full(c)).sum();

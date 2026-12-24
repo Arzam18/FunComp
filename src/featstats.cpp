@@ -3,6 +3,7 @@
 #include "datagen.h"
 #include "movegen.h"
 #include "pawn_features.h"
+#include "square_features.h"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -206,6 +207,26 @@ void extract_s3(const Position& pos, Set& out) {
     }
 }
 
+// Family R (test 203, square_features.h): White's view unmirrored, one block or part of the extras (the input range
+// [From, To) of the block that Bits make).
+template <unsigned Bits, int From, int To>
+void extract_r(const Position& pos, Set& out) {
+    std::uint32_t buf[sqfeat::RELATION_MAX];
+    const int n = sqfeat::relations(pos, Bits, Color::White, 0, buf);
+    for (int i = 0; i < n; ++i)
+        if (buf[i] >= static_cast<std::uint32_t>(From) && buf[i] < static_cast<std::uint32_t>(To)) out.push_back(buf[i]);
+}
+constexpr int RX = 2 * sqfeat::REL_XRAY, RP = RX + sqfeat::REL_PASSER_PRESSURE + sqfeat::REL_PASSER_BLOCK;
+
+// Family A (test 204, square_features.h): White's view unmirrored, the block that Bits make.
+template <unsigned Bits>
+void extract_a(const Position& pos, Set& out) {
+    std::uint32_t buf[sqfeat::ATTACK_STATE_MAX];
+    const int n = sqfeat::attack_states(pos, Bits, Color::White, 0, buf);
+    out.insert(out.end(), buf, buf + n);
+}
+constexpr unsigned RTCX = sqfeat::RelThreats | sqfeat::RelSupport | sqfeat::RelCentred | sqfeat::RelExtras;
+
 struct Family {
     const char* name;
     std::uint32_t ids;  // feature ids are below this
@@ -224,6 +245,13 @@ const Family FAMILIES[] = {
     {"S1 attacked", 128, extract_s1, 0, nullptr},
     {"S2 least attacker", 768, extract_s2, 0, nullptr},
     {"S3 king zone", 128, extract_s3, 0, nullptr},
+    {"R x-rays", sqfeat::REL_EXTRAS, extract_r<sqfeat::RelExtras, 0, RX>, 0, nullptr},
+    {"R passer paths", sqfeat::REL_EXTRAS, extract_r<sqfeat::RelExtras, RX, RP>, 0, nullptr},
+    {"R king area", sqfeat::REL_EXTRAS, extract_r<sqfeat::RelExtras, RP, sqfeat::REL_EXTRAS>, 0, nullptr},
+    {"R all (tscx)", 2 * sqfeat::REL_CENTRED + sqfeat::REL_EXTRAS, extract_r<RTCX, 0, 2 * sqfeat::REL_CENTRED + sqfeat::REL_EXTRAS>,
+     0, nullptr},
+    {"A incoming states", sqfeat::ATTACK_INCOMING, extract_a<sqfeat::AttackIncoming>, 0, nullptr},
+    {"A outgoing roles", sqfeat::ATTACK_OUTGOING, extract_a<sqfeat::AttackOutgoing>, 0, nullptr},
 };
 
 // The family's possible features: those some legal-looking placement can
@@ -248,7 +276,7 @@ std::uint64_t possible(std::size_t family) {
         case 6: case 8: return 128;
         case 7: return 768;
     }
-    return 0;
+    return family >= 9 ? FAMILIES[family].ids : 0;  // families R and A: their id spaces
 }
 
 struct Stats {

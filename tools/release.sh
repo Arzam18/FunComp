@@ -6,15 +6,17 @@
 #   bash tools/release.sh <version> <network .nnue> [levels...]     (levels: x86-64 x86-64-v3 by default)
 #
 # x86-64: any 64-bit x86 CPU; x86-64-v2: POPCNT and SSE4.2 (about 2009 on); x86-64-v3: AVX2 and BMI2 (Haswell, Zen
-# and later), the fast build; x86-64-v4: AVX-512 (Ice Lake, Zen 4 and later; about 10% faster for a flat network on
-# Zen 4, measured 2026-10-19), only when tested on such a CPU. Release build type, statically linked, no LTO or PGO
-# (measured to give nothing). The network's search parameters are the source's defaults (params.h, NnueScale
+# and later), the fast build; x86-64-v4: AVX-512 (about 10% faster for a flat network on Zen 4, measured 2026-10-19);
+# x86-64-v4-vnni: AVX-512 with VNNI (Intel Ice Lake and Cascade Lake, AMD Zen 4 and later; Skylake-X has AVX-512
+# without it), the v4 build with -mavx512vnni, about 2% faster than v3 for 3.2's layered network on Zen 4 (results.md,
+# 12-08). The v4 builds only when tested on such a CPU. Release build type, statically linked, no LTO or PGO
+# (measured to give nothing); RESEARCH off (no research commands or options). The network's search parameters are the source's defaults (params.h, NnueScale
 # included). The float paths (CMakeLists.txt, FUNCOMP_SIMD_FLOAT): AVX2 with FMA (v3, v4; Android's NEON computes
 # the same) and the plain C++ fallback (x86-64, v2). A flat network has one bench count; a multi-layer network one
 # for each path (the author, 2026-10-28): CMake's BENCH_NODES_EMBEDDED and BENCH_NODES_EMBEDDED_PLAIN.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-[ $# -ge 2 ] || { sed -n '2,14p' "$0"; exit 1; }
+[ $# -ge 2 ] || { sed -n '2,16p' "$0"; exit 1; }
 version=$1 net=$(cygpath -m "$(realpath "$2")"); shift 2
 if [ $# -eq 0 ]; then levels=(x86-64 x86-64-v3); else levels=("$@"); fi
 [ -f "$net" ] || { echo "no network $net"; exit 1; }
@@ -23,15 +25,16 @@ mkdir -p "$rel"
 declare -A benches  # float path -> its levels' counts
 for level in "${levels[@]}"; do
     dir=build-rel-$version-$level
-    flags=""; [ "$level" = x86-64-v4 ] && flags="-mavx512vnni"
-    cmake -S . -B "$dir" -G Ninja -DCMAKE_BUILD_TYPE=Release -DARCH="$level" -DCMAKE_CXX_FLAGS="$flags" \
-        -DEMBED_NET="$net" -DTUNE=OFF > "$dir.cmake.log" 2>&1
+    arch=$level flags=""; [ "$level" = x86-64-v4-vnni ] && arch=x86-64-v4 flags="-mavx512vnni"
+    cmake -S . -B "$dir" -G Ninja -DCMAKE_BUILD_TYPE=Release -DARCH="$arch" -DCMAKE_CXX_FLAGS="$flags" \
+        -DEMBED_NET="$net" -DTUNE=OFF -DRESEARCH=OFF > "$dir.cmake.log" 2>&1
     cmake --build "$dir" --target chess > "$dir.build.log" 2>&1
     path=plain; grep -q '^FUNCOMP_SIMD_FLOAT:INTERNAL=1$' "$dir/CMakeCache.txt" && path=simd
     out=$rel/funcomp-$version-$level.exe
     cp "$dir/chess.exe" "$out"
-    if [ "$level" = x86-64-v4 ] && ! grep -q avx512f /proc/cpuinfo 2>/dev/null; then
-        echo "$out: built, not run here (no AVX-512 on this CPU): test it on one before shipping"
+    need=; [ "$arch" = x86-64-v4 ] && need=avx512f; [ "$level" = x86-64-v4-vnni ] && need=avx512_vnni
+    if [ -n "$need" ] && ! grep -qw $need /proc/cpuinfo 2>/dev/null; then
+        echo "$out: built, not run here (no $need on this CPU): test it on one before shipping"
         continue
     fi
     b=$("$out" bench 2>&1 | grep -a ' nodes ' | tail -1 | awk '{print $1}')

@@ -34,7 +34,12 @@ public:
 
     // Recomputes from scratch; call at the root of every search.
     void reset(const Position& pos);
-    void push(const MoveChanges& changes);
+    // `after`: the position the move led to (family R's change recorder reads it; nnue.h).
+    void push(const MoveChanges& changes, const Position& after);
+    // After a null move: the pieces stay where they are, so with a network the
+    // new ply reads its parent's accumulators instead of a copy of them (the
+    // same evaluations: eval.cpp).
+    void push_null();
     void pop() { --top_; }
 
     // Same result as evaluate(pos) for the position the stack describes.
@@ -61,11 +66,21 @@ private:
     // Their extra-input lists, for networks with extra families (nnue.h),
     // linked to the accumulators at each reset.
     std::vector<nnue::ExtraLists> nnue_extras_;
+    // The accumulator each ply reads: its own (slot_[i] == i), or after a
+    // null move its parent's (push_null()).
+    std::array<std::uint16_t, STACK_SIZE> slot_{};
     // Stale views are rebuilt through this thread's refresh cache (nnue.h).
-    // Updates stay eager: lazy ones (applied only when a node evaluates)
-    // measured 3-5% slower on every net, since the search evaluates at
-    // nearly every node (ROADMAP 5d, 2026-10-06).
+    // Updates are eager for every net but those whose relation changes are recorded (family R's threats and support): for those
+    // the move's changes are kept and its columns applied when an evaluation needs them (catch_up()). There a skipped
+    // update saves about three times a plain net's work: +7.3% nodes a second on t203-r (test 294, 12-04, an 8700K). On
+    // plain nets lazy updates measured 1.5-5% slower or level four times (ROADMAP 5d, 10-06; branch lazy-acc 7e43ae8, 11-14): the
+    // skipped work is mostly memory latency that the next evaluation pays anyway, without the overlap.
     mutable nnue::RefreshCache cache_;
+    bool lazy_ = false;  // this search's updates wait (set at reset())
+    std::vector<MoveChanges> changes_;              // a ply's move, until its update is applied
+    std::vector<sqfeat::RelationDelta> deltas_;     // and its relation changes
+    mutable std::array<bool, STACK_SIZE> applied_{};  // a slot's accumulator has its move's update
+    void catch_up(std::size_t s) const;
     int top_ = 0;
     // A network was loaded at the last reset: stack_ is then left as it was.
     bool network_ = false;

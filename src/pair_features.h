@@ -1,5 +1,6 @@
 #pragma once
 #include "position.h"
+#include <array>
 #include <cstdint>
 
 // Pair features (ROADMAP, Try 5, the shared framework): a relation between
@@ -89,5 +90,34 @@ int block_size(unsigned families);
 // The active pair inputs of `families` from `view` (its squares mirrored
 // left-right when flip is 7), as offsets into the pair block, ascending.
 int inputs(const Position& pos, unsigned families, Color view, int flip, std::uint32_t* out);
+
+// Line control's lines in a position, in White's coordinates (11-01; the
+// author: "Why can't this be a few bitboard operations?"): each file's pawns
+// and majors (rooks or queens) by side, each rank's majors, each diagonal of
+// length 3 or more (numbered as L's) with its bishops or queens by side and
+// whether a pawn of either side stands on it. Found once for both views from
+// folded bitboards; a view's inputs follow from it (line_inputs()), and two
+// states differ exactly where lines changed.
+struct LineState {
+    std::array<std::uint8_t, 2> pawns{}, majors{};  // by file, a bit each, [White, Black]
+    std::array<std::uint8_t, 2> rank_majors{};      // by rank
+    std::array<std::uint32_t, 2> diags{};           // by diagonal (bits 0-21)
+    std::uint32_t diag_pawns = 0;
+    bool operator==(const LineState&) const = default;
+};
+LineState line_state(const Position& pos);
+// A view's line-control inputs from a state, numbered within L's 336 as
+// inputs() numbers them, ascending; at most 38.
+inline constexpr int MAX_LINE_INPUTS = 38;
+int line_inputs(const LineState& state, Color view, int flip, std::uint32_t* out);
+// Both views' line-control inputs that change from `was` to `now` (11-01:
+// each changed line's code once, both views' inputs from a table): for
+// White's view [0] and Black's [1], with `flip` their mirrorings, those that
+// leave (`out`, `n_out`) and those that appear (`in`, `n_in`).
+struct LineChanges {
+    std::uint32_t out[2][MAX_LINE_INPUTS], in[2][MAX_LINE_INPUTS];
+    int n_out[2], n_in[2];
+};
+void line_changes(const LineState& was, const LineState& now, const std::array<int, 2>& flip, LineChanges& changes);
 
 }  // namespace pairfeat
